@@ -267,6 +267,25 @@ class H(BaseHTTPRequestHandler):
                 "<form method=post>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
                 "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
                 "<button>Gerar Pix</button></form></div>", a))
+        if p.startswith("/pedido/"):
+            token=p.split("/")[-1]
+            c=db(); v=c.execute("SELECT * FROM vendas WHERE token=?",(token,)).fetchone()
+            if v and v["status"]!="pago" and MP_TOKEN and getv(v,"pagamento_id"):
+                try:
+                    pag=mp_api("GET", f"/v1/payments/{v['pagamento_id']}")
+                    if pag.get("status")=="approved":
+                        c.execute("UPDATE vendas SET status='pago' WHERE token=?",(token,)); c.commit()
+                        v=c.execute("SELECT * FROM vendas WHERE token=?",(token,)).fetchone()
+                except Exception as e:
+                    print("ERRO CONSULTA MP:", e, flush=True)
+            c.close()
+            if not v: return self.send_html(pagina("Pedido","<h1>Pedido não encontrado</h1>",a),404)
+            if v["status"]=="pago":
+                return self.send_html(pagina("Pagamento confirmado",
+                    f"<h1>Pagamento confirmado!</h1><p><a href='/baixar/{token}'><button>Baixar ebook</button></a></p>",a))
+            return self.send_html(pagina("Aguardando pagamento",
+                "<h1>Aguardando pagamento</h1><p>Pague o Pix e recarregue esta página. O ebook só libera depois da confirmação.</p>"
+                f"<p><a href='/pedido/{token}'><button>Já paguei, conferir</button></a></p>",a))
         if p.startswith("/baixar/"):
             token=p.split("/")[-1]
             c=db(); v=c.execute("SELECT v.*,l.pdf_bytes,l.titulo FROM vendas v JOIN livros l ON l.id=v.livro_id WHERE v.token=? AND v.status='pago'",(token,)).fetchone(); c.close()
@@ -344,7 +363,7 @@ class H(BaseHTTPRequestHandler):
             tx=((pag.get("point_of_interaction") or {}).get("transaction_data") or {})
             qr=tx.get("qr_code",""); img=tx.get("qr_code_base64","")
             corpo=f"<h1>Pague com Pix</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
-            if not img and qr:
+            if qr:
                 try:
                     import segno, io as _io
                     buf=_io.BytesIO(); segno.make(qr).save(buf, kind="svg", scale=6)
@@ -353,9 +372,9 @@ class H(BaseHTTPRequestHandler):
                     corpo+=f"<p><img alt='QR Pix' style='width:280px;max-width:100%;background:#fff' src='data:image/svg+xml;base64,{img_svg}'></p>"
                 except Exception as e:
                     print("ERRO QR:", e, flush=True)
-            if img: corpo+=f"<p><img alt='QR Pix' style='width:280px;max-width:100%' src='data:image/png;base64,{img}'></p>"
+
             corpo+=f"<p>Copia e cola:</p><textarea rows=4 readonly>{html.escape(qr)}</textarea>"
-            corpo+=f"<p>Depois de pagar, <a href='/baixar/{token}'>clique aqui para baixar o ebook</a>. Guarde este link.</p></div>"
+            corpo+=f"<p>Depois de pagar, <a href='/pedido/{token}'>clique aqui para liberar o ebook</a>. Guarde este link.</p></div>"
             return self.send_html(pagina("Pague com Pix", corpo))
         if p == "/cadastrar":
             c = db()
