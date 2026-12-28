@@ -80,6 +80,8 @@ def init():
     else:
         for col in ["previa TEXT","capa_bytes BYTEA","pdf_bytes BYTEA","previa_bytes BYTEA"]:
             c.execute(f"ALTER TABLE livros ADD COLUMN IF NOT EXISTS {col}")
+        for col in ["email TEXT","status TEXT DEFAULT 'pendente'","pagamento_id TEXT","token TEXT"]:
+            c.execute(f"ALTER TABLE vendas ADD COLUMN IF NOT EXISTS {col}")
     c.commit(); c.close()
 
 def hash_senha(s, salt=None):
