@@ -77,6 +77,8 @@ def init():
     CREATE TABLE IF NOT EXISTS saques(id {idpk}, autor_id INTEGER, valor REAL,
       pix TEXT, status TEXT DEFAULT 'pendente', criado TEXT DEFAULT CURRENT_TIMESTAMP,
       pago_em TEXT);
+    CREATE TABLE IF NOT EXISTS visitas(id {idpk}, pagina TEXT,
+      visitante_hash TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     """)
     if not PG:
         cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
@@ -188,6 +190,53 @@ IMPORT_TOKEN = os.environ.get("IMPORT_TOKEN", "")
 def admin_ok(headers):
     return bool(IMPORT_TOKEN) and secrets.compare_digest(headers.get("X-Import-Token",""), IMPORT_TOKEN)
 
+PAGINAS_PUBLICAS = {"/", "/catalogo", "/carrinho", "/cadastrar", "/entrar", "/recuperar"}
+def pagina_publica(p):
+    return p in PAGINAS_PUBLICAS or p.startswith("/comprar/") or p.startswith("/loja/")
+
+BOTS = ("bot", "crawler", "spider", "healthcheck", "headless", "curl",
+        "wget", "python-requests", "go-http-client", "uptime", "pingdom",
+        "facebookexternalhit", "slurp", "bingpreview", "lighthouse")
+
+def registrar_visita(headers, client_ip, p, forcar=False):
+    """Conta visita sem guardar dado pessoal: so pagina + hash(IP+UA com salt).
+
+    forcar=True: beacon da loja principal (pagina ja validada como loja:<p>).
+    """
+    if not forcar and not pagina_publica(p): return
+    ua = headers.get("User-Agent", "")
+    if not ua or any(b in ua.lower() for b in BOTS): return
+    ip = (headers.get("X-Forwarded-For", "").split(",")[0].strip() or client_ip or "")
+    salt = IMPORT_TOKEN or "estante-visitas-v1"
+    vh = hashlib.sha256(f"{salt}|{ip}|{ua}".encode()).hexdigest()
+    try:
+        c = db()
+        c.execute("INSERT INTO visitas(pagina,visitante_hash) VALUES(?,?)", (p[:120], vh))
+        c.commit(); c.close()
+    except Exception:
+        pass  # visita nunca quebra a pagina
+
+def stats_visitas(c):
+    """Hoje/7 dias no fuso de Natal (UTC-3); criado e gravado em UTC."""
+    import datetime
+    agora_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    hoje_local = (agora_utc - datetime.timedelta(hours=3)).date()
+    inicio_hoje = datetime.datetime.combine(hoje_local, datetime.time()) + datetime.timedelta(hours=3)
+    inicio_7d = inicio_hoje - datetime.timedelta(days=6)
+    fmt = "%Y-%m-%d %H:%M:%S"
+    def conta(sql, args=()):
+        return c.execute(sql, args).fetchone()["n"]
+    return {
+        "hoje": conta("SELECT COUNT(*) n FROM visitas WHERE criado>=?", (inicio_hoje.strftime(fmt),)),
+        "unicos_hoje": conta("SELECT COUNT(DISTINCT visitante_hash) n FROM visitas WHERE criado>=?",
+                             (inicio_hoje.strftime(fmt),)),
+        "sete_dias": conta("SELECT COUNT(*) n FROM visitas WHERE criado>=?", (inicio_7d.strftime(fmt),)),
+        "total": conta("SELECT COUNT(*) n FROM visitas"),
+        "top": c.execute("SELECT pagina,COUNT(*) n FROM visitas WHERE criado>=? "
+                         "GROUP BY pagina ORDER BY n DESC, pagina LIMIT 10",
+                         (inicio_7d.strftime(fmt),)).fetchall(),
+    }
+
 def mascara_pix(pix):
     pix=(pix or "").strip()
     if not pix: return "(sem chave Pix cadastrada)"
@@ -261,6 +310,18 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "2")
             self.end_headers(); return self.wfile.write(b"ok")
+        if p == "/visita":  # beacon da loja principal (converterfoto.com.br)
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            pagina_loja = re.sub(r"[^a-z0-9/_-]", "", (qs.get("p", ["home"])[0] or "home").lower())[:40] or "home"
+            registrar_visita(self.headers,
+                             self.client_address[0] if self.client_address else "",
+                             "loja:" + pagina_loja, forcar=True)
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers(); return
+        registrar_visita(self.headers, self.client_address[0] if self.client_address else "", p)
         a = self.autor()
         if p == "/":
             return self.send_html(pagina("Publique seu livro",
@@ -394,6 +455,7 @@ class H(BaseHTTPRequestHandler):
             saldos = {au["id"]: saldo_autor(c, au["id"]) for au in autores}
             n_livros_autor = {r["autor_id"]: r["n"] for r in c.execute(
                 "SELECT autor_id,COUNT(*) n FROM livros GROUP BY autor_id").fetchall()}
+            visitas = stats_visitas(c)
             c.close()
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             aviso = ""
@@ -438,8 +500,17 @@ class H(BaseHTTPRequestHandler):
                 f"onsubmit=\"return confirm('Recusar este saque? O saldo volta para o autor.')\">"
                 f"<input type=hidden name=csrf value={csrf}><button>Recusar</button></form></div>"
                 for s in saques_pend)
+            top_visitas = "".join(
+                f"<div class=card>{html.escape(v['pagina'] or '')} — <b>{v['n']}</b> visita(s)</div>"
+                for v in visitas["top"])
+            bloco_visitas = (
+                f"<h2>Visitantes</h2><div class=card>"
+                f"Hoje: <b>{visitas['hoje']}</b> visita(s) · "
+                f"Visitantes únicos hoje: <b>{visitas['unicos_hoje']}</b><br>"
+                f"Últimos 7 dias: <b>{visitas['sete_dias']}</b> · Total: <b>{visitas['total']}</b></div>"
+                f"<h3>Páginas mais vistas (7 dias)</h3>{top_visitas or '<p>Nenhuma visita ainda.</p>'}")
             return self.send_html(pagina("Admin",
-                f"<h1>Painel admin</h1>{aviso}{resumo}"
+                f"<h1>Painel admin</h1>{aviso}{resumo}{bloco_visitas}"
                 f"<h2>Saques pendentes</h2>{linhas_saques or '<p>Nenhum saque pendente.</p>'}"
                 f"<h2>Autores e saldos</h2>{linhas_autores or '<p>Nenhum autor.</p>'}"
                 f"<h2>Vendas pagas</h2>{linhas_vendas('pago') or '<p>Nenhuma venda paga.</p>'}"
