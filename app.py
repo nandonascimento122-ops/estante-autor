@@ -19,6 +19,7 @@ DB = os.path.join(DATA, "estante.db")
 UP = os.path.join(DATA, "uploads")
 GANHO = 6.00
 PRECO_MIN = 9.90
+SAQUE_MIN = 30.00
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -39,6 +40,9 @@ class Conn:
         for stmt in sql.split(";"):
             if stmt.strip(): self.execute(stmt)
     def commit(self): self.c.commit()
+    def rollback(self):
+        try: self.c.rollback()
+        except Exception: pass
     def close(self): self.c.close()
 
 def db(): return Conn()
@@ -70,6 +74,9 @@ def init():
     CREATE TABLE IF NOT EXISTS vendas(id {idpk}, livro_id INTEGER, valor REAL,
       ganho REAL, email TEXT, status TEXT DEFAULT 'pendente', pagamento_id TEXT,
       token TEXT, itens TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS saques(id {idpk}, autor_id INTEGER, valor REAL,
+      pix TEXT, status TEXT DEFAULT 'pendente', criado TEXT DEFAULT CURRENT_TIMESTAMP,
+      pago_em TEXT);
     """)
     if not PG:
         cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
@@ -164,6 +171,26 @@ def mp_api(method, path, body=None):
         return json.loads(r.read().decode())
 
 IMPORT_TOKEN = os.environ.get("IMPORT_TOKEN", "")
+
+def admin_ok(headers):
+    return bool(IMPORT_TOKEN) and secrets.compare_digest(headers.get("X-Import-Token",""), IMPORT_TOKEN)
+
+def mascara_pix(pix):
+    pix=(pix or "").strip()
+    if not pix: return "(sem chave Pix cadastrada)"
+    if "@" in pix:
+        nome,dom=pix.split("@",1)
+        return (nome[:2]+"***@"+dom) if len(nome)>2 else ("***@"+dom)
+    if len(pix)<=6: return "***"+pix[-2:]
+    return pix[:3]+"***"+pix[-2:]
+
+def saldo_autor(c, autor_id):
+    """(ganhos de vendas pagas, reservado em saques pendente/pago, disponivel)"""
+    ganho=float(c.execute("SELECT COALESCE(SUM(v.ganho),0) g FROM vendas v JOIN livros l "
+                          "ON l.id=v.livro_id WHERE l.autor_id=? AND v.status='pago'",(autor_id,)).fetchone()["g"] or 0)
+    reservado=float(c.execute("SELECT COALESCE(SUM(valor),0) g FROM saques "
+                              "WHERE autor_id=? AND status IN ('pendente','pago')",(autor_id,)).fetchone()["g"] or 0)
+    return round(ganho,2), round(reservado,2), round(ganho-reservado,2)
 WHATSAPP_LOJA = os.environ.get("WHATSAPP_LOJA", "5584994552915")
 
 def livro_por_store(c, store_id):
@@ -262,15 +289,38 @@ class H(BaseHTTPRequestHandler):
             if not a: return self.redir("/entrar")
             c = db()
             livros = c.execute("SELECT * FROM livros WHERE autor_id=? ORDER BY id DESC", (a["id"],)).fetchall()
-            ganho = c.execute("SELECT COALESCE(SUM(v.ganho),0) g FROM vendas v JOIN livros l "
-                              "ON l.id=v.livro_id WHERE l.autor_id=? AND v.status='pago'", (a["id"],)).fetchone()["g"]
+            ganho, reservado, disponivel = saldo_autor(c, a["id"])
+            saques = c.execute("SELECT * FROM saques WHERE autor_id=? ORDER BY id DESC", (a["id"],)).fetchall()
             c.close()
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            aviso = ""
+            if qs.get("saque",[""])[0]=="ok":
+                aviso="<p class=ok>Pedido de saque registrado! Você recebe no Pix cadastrado.</p>"
+            elif qs.get("saque",[""])[0]=="erro":
+                aviso=f"<p class=erro>Não deu para pedir o saque. Valor mínimo R$ {SAQUE_MIN:.2f} e no máximo o saldo disponível.</p>"
+            if disponivel >= SAQUE_MIN and (a["pix"] or "").strip():
+                form_saque=(f"<form method=post action=/saque>Valor do saque (R$)<input name=valor type=number "
+                            f"step=0.01 min={SAQUE_MIN:.2f} max={disponivel:.2f} value={disponivel:.2f} required>"
+                            "<button>Pedir saque Pix</button></form>")
+            elif not (a["pix"] or "").strip():
+                form_saque="<p>Cadastre uma chave Pix para poder sacar.</p>"
+            else:
+                form_saque=f"<p>Saque a partir de R$ {SAQUE_MIN:.2f} de saldo disponível.</p>"
+            hist = "".join(f"<div class=card>Saque <b>R$ {float(sq['valor']):.2f}</b> — {html.escape(sq['status'])}"
+                           f" — pedido em {html.escape(str(sq['criado'] or ''))}"
+                           + (f" — pago em {html.escape(str(sq['pago_em']))}" if getv(sq,'pago_em') else "")
+                           + f"<br>Pix: {html.escape(mascara_pix(sq['pix']))}</div>" for sq in saques)
             linhas = "".join(f"<div class=card><b>{html.escape(l['titulo'])}</b> — R$ {l['preco']:.2f} "
-                f"(você ganha R$ {GANHO:.2f}/venda) — status: {l['status']}</div>" for l in livros)
+                f"(você ganha R$ {float(getv(l,'ganho_venda') or GANHO):.2f}/venda) — status: {l['status']}</div>" for l in livros)
             return self.send_html(pagina("Meu painel",
-                f"<h1>Olá, {html.escape(a['nome'])}</h1>"
-                f"<div class=card>Ganhos acumulados: <b>R$ {ganho:.2f}</b></div>"
+                f"<h1>Olá, {html.escape(a['nome'])}</h1>{aviso}"
+                f"<div class=card>Ganhos acumulados: <b>R$ {ganho:.2f}</b><br>"
+                f"Em saques (pendentes/pagos): <b>R$ {reservado:.2f}</b><br>"
+                f"Saldo disponível para saque: <b>R$ {disponivel:.2f}</b><br>"
+                f"Chave Pix cadastrada: <b>{html.escape(mascara_pix(a['pix']))}</b>"
+                f"{form_saque}</div>"
                 "<p><a href=/publicar><button>Publicar novo livro</button></a></p>"
+                f"<h2>Histórico de saques</h2>{hist or '<p>Nenhum saque ainda.</p>'}"
                 f"<h2>Meus livros</h2>{linhas or '<p>Nenhum livro ainda.</p>'}", a))
         if p == "/publicar":
             if not a: return self.redir("/entrar")
@@ -304,6 +354,16 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
                     self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
+        if p == "/admin/saques":
+            if not admin_ok(self.headers):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
+            c=db(); rows=c.execute("SELECT s.*,a.nome autor,a.email FROM saques s "
+                                   "JOIN autores a ON a.id=s.autor_id ORDER BY s.id DESC").fetchall(); c.close()
+            dados=[{"id":r["id"],"autor_id":r["autor_id"],"autor":r["autor"],"email":r["email"],
+                    "valor":float(r["valor"]),"pix":r["pix"],"status":r["status"],
+                    "criado":str(r["criado"] or ""),"pago_em":(str(r["pago_em"]) if getv(r,"pago_em") else None)}
+                   for r in rows]
+            return self.send_html(json.dumps(dados,ensure_ascii=False).encode())
         if p == "/admin/mapa-loja":
             if not IMPORT_TOKEN or not secrets.compare_digest(self.headers.get("X-Import-Token",""), IMPORT_TOKEN):
                 return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
@@ -437,6 +497,58 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return self.send_html(b"ok")
+        if p == "/saque":
+            a = self.autor()
+            if not a: return self.redir("/entrar")
+            try: valor = round(float(str(campos.get("valor","")).replace(",",".")),2)
+            except Exception: valor = 0
+            pix = (a["pix"] or "").strip()
+            if valor < SAQUE_MIN or not pix:
+                return self.redir("/painel?saque=erro")
+            c = db()
+            try:
+                # trava a linha do autor (PG) / o banco (SQLite) p/ pedidos simultaneos
+                # nao passarem do saldo: o 2o so calcula depois que o 1o grava.
+                if PG: c.execute("SELECT id FROM autores WHERE id=? FOR UPDATE",(a["id"],)).fetchone()
+                else: c.execute("BEGIN IMMEDIATE")
+                ganho, reservado, disponivel = saldo_autor(c, a["id"])
+                if valor > disponivel + 0.001:
+                    c.rollback(); c.close()
+                    return self.redir("/painel?saque=erro")
+                c.execute("INSERT INTO saques(autor_id,valor,pix,status) VALUES(?,?,?,'pendente')",
+                          (a["id"], valor, pix))
+                c.commit()
+            except Exception as e:
+                print("ERRO SAQUE:", e, flush=True)
+                c.rollback(); c.close()
+                return self.redir("/painel?saque=erro")
+            c.close()
+            return self.redir("/painel?saque=ok")
+        if p == "/admin/saques" or p.startswith("/admin/saques/"):
+            if not admin_ok(self.headers):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>"),404)
+            sid = campos.get("id","")
+            acao = (campos.get("acao") or campos.get("status") or "").strip().lower()
+            partes = [x for x in p.split("/") if x]
+            if len(partes) >= 3 and partes[2].isdigit(): sid = partes[2]
+            if len(partes) >= 4: acao = partes[3].lower()
+            if acao in ("pagar","marcar_pago"): acao = "pago"
+            if acao in ("recusar",): acao = "recusado"
+            if not str(sid).isdigit() or acao not in ("pago","recusado"):
+                return self.send_html(b'{"erro":"id/acao"}',400)
+            c=db(); sq=c.execute("SELECT * FROM saques WHERE id=?",(int(sid),)).fetchone()
+            if not sq:
+                c.close(); return self.send_html(b'{"erro":"saque nao encontrado"}',404)
+            if sq["status"] == acao:
+                c.close(); return self.send_html(json.dumps({"ok":True,"id":int(sid),"status":acao,"ja_estava":True}).encode())
+            if sq["status"] != "pendente":
+                c.close(); return self.send_html(b'{"erro":"saque ja finalizado"}',409)
+            if acao == "pago":
+                c.execute("UPDATE saques SET status='pago', pago_em=CURRENT_TIMESTAMP WHERE id=? AND status='pendente'",(int(sid),))
+            else:
+                c.execute("UPDATE saques SET status='recusado' WHERE id=? AND status='pendente'",(int(sid),))
+            c.commit(); c.close()
+            return self.send_html(json.dumps({"ok":True,"id":int(sid),"status":acao}).encode())
         if p.startswith("/comprar/") or p.startswith("/loja/") or p == "/carrinho":
             c=db()
             if p == "/carrinho":
