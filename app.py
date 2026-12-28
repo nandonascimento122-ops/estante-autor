@@ -63,7 +63,7 @@ button{background:#f2a900;border:0;padding:12px 20px;border-radius:10px;font-wei
 .erro{color:#b4453a;font-weight:700}.ok{color:#0f766e;font-weight:700}"""
 
 def pagina(titulo, corpo, autor=None):
-    nav = '<a href="/">Estante</a> <a href="/catalogo">Catálogo</a>'
+    nav = '<a href="https://converterfoto.com.br/">← Voltar para a loja</a> <a href="/">Estante Autor</a> <a href="/catalogo">Catálogo</a>'
     nav += ' <a href="/painel">Meu painel</a> <a href="/sair">Sair</a>' if autor else \
            ' <a href="/entrar">Entrar</a> <a href="/cadastrar">Criar conta</a>'
     return f"<!DOCTYPE html><html lang=pt-BR><head><meta charset=utf-8>" \
