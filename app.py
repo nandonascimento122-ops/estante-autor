@@ -344,7 +344,16 @@ class H(BaseHTTPRequestHandler):
             tx=((pag.get("point_of_interaction") or {}).get("transaction_data") or {})
             qr=tx.get("qr_code",""); img=tx.get("qr_code_base64","")
             corpo=f"<h1>Pague com Pix</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
-            if img: corpo+=f"<p><img style='max-width:280px;width:100%' src='data:image/png;base64,{img}'></p>"
+            if not img and qr:
+                try:
+                    import segno, io as _io
+                    buf=_io.BytesIO(); segno.make(qr).save(buf, kind="svg", scale=6)
+                    import base64 as _b64
+                    img_svg=_b64.b64encode(buf.getvalue()).decode()
+                    corpo+=f"<p><img alt='QR Pix' style='width:280px;max-width:100%;background:#fff' src='data:image/svg+xml;base64,{img_svg}'></p>"
+                except Exception as e:
+                    print("ERRO QR:", e, flush=True)
+            if img: corpo+=f"<p><img alt='QR Pix' style='width:280px;max-width:100%' src='data:image/png;base64,{img}'></p>"
             corpo+=f"<p>Copia e cola:</p><textarea rows=4 readonly>{html.escape(qr)}</textarea>"
             corpo+=f"<p>Depois de pagar, <a href='/baixar/{token}'>clique aqui para baixar o ebook</a>. Guarde este link.</p></div>"
             return self.send_html(pagina("Pague com Pix", corpo))
