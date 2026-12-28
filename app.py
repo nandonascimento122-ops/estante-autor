@@ -6,7 +6,7 @@ Local:  python3 app.py            -> http://localhost:8765
 Render: start command `python app.py`; a porta vem da variável PORT.
 Dados:  DATA_DIR (opcional) aponta banco+uploads para um disco persistente.
 """
-import sqlite3, hashlib, secrets, os, html, urllib.parse, re
+import sqlite3, hashlib, secrets, os, html, urllib.parse, re, json, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 
@@ -67,12 +67,16 @@ def init():
       capa_bytes {bytet}, pdf_bytes {bytet}, previa_bytes {bytet},
       status TEXT DEFAULT 'em_analise', criado TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS vendas(id {idpk}, livro_id INTEGER, valor REAL,
-      ganho REAL, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+      ganho REAL, email TEXT, status TEXT DEFAULT 'pendente', pagamento_id TEXT,
+      token TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     """)
     if not PG:
         cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
         for col,typ in [("previa","TEXT"),("capa_bytes","BLOB"),("pdf_bytes","BLOB"),("previa_bytes","BLOB")]:
             if col not in cols: c.execute(f"ALTER TABLE livros ADD COLUMN {col} {typ}")
+        vcols=[r[1] for r in c.execute("PRAGMA table_info(vendas)")]
+        for col in ["email","status","pagamento_id","token"]:
+            if col not in vcols: c.execute(f"ALTER TABLE vendas ADD COLUMN {col} TEXT")
     else:
         for col in ["previa TEXT","capa_bytes BYTEA","pdf_bytes BYTEA","previa_bytes BYTEA"]:
             c.execute(f"ALTER TABLE livros ADD COLUMN IF NOT EXISTS {col}")
@@ -137,6 +141,16 @@ def gera_previa(pdf_bytes, nome):
     except Exception:
         return None, None
 
+
+MP_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "")
+def mp_api(method, path, body=None):
+    req = urllib.request.Request("https://api.mercadopago.com" + path,
+        data=json.dumps(body).encode() if body else None, method=method,
+        headers={"Authorization": "Bearer " + MP_TOKEN, "Content-Type": "application/json",
+                 "X-Idempotency-Key": secrets.token_hex(16)})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -155,7 +169,7 @@ class H(BaseHTTPRequestHandler):
     def redir(self, url, extra=None):
         self.send_html(b"", 302, [("Location", url)] + (extra or []))
     def form(self):
-        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n); self._raw = body
         ct = self.headers.get("Content-Type", "")
         if "multipart" in ct: return parse_multipart(body, ct)
         return dict(urllib.parse.parse_qsl(body.decode())), {}
@@ -202,7 +216,7 @@ class H(BaseHTTPRequestHandler):
             c = db()
             livros = c.execute("SELECT * FROM livros WHERE autor_id=? ORDER BY id DESC", (a["id"],)).fetchall()
             ganho = c.execute("SELECT COALESCE(SUM(v.ganho),0) g FROM vendas v JOIN livros l "
-                              "ON l.id=v.livro_id WHERE l.autor_id=?", (a["id"],)).fetchone()["g"]
+                              "ON l.id=v.livro_id WHERE l.autor_id=? AND v.status='pago'", (a["id"],)).fetchone()["g"]
             c.close()
             linhas = "".join(f"<div class=card><b>{html.escape(l['titulo'])}</b> — R$ {l['preco']:.2f} "
                 f"(você ganha R$ {GANHO:.2f}/venda) — status: {l['status']}</div>" for l in livros)
@@ -243,6 +257,24 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
                     self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
+        if p.startswith("/comprar/"):
+            c=db(); l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
+            if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>",a),404)
+            return self.send_html(pagina("Comprar",
+                f"<h1>{html.escape(l['titulo'])}</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
+                "<p>Pagamento por Pix. Depois de pagar, você baixa o ebook aqui mesmo.</p>"
+                "<form method=post>Seu e-mail<input name=email type=email required>"
+                "<button>Gerar Pix</button></form></div>", a))
+        if p.startswith("/baixar/"):
+            token=p.split("/")[-1]
+            c=db(); v=c.execute("SELECT v.*,l.pdf_bytes,l.titulo FROM vendas v JOIN livros l ON l.id=v.livro_id WHERE v.token=? AND v.status='pago'",(token,)).fetchone(); c.close()
+            if v and getv(v,"pdf_bytes"):
+                data=blob(v["pdf_bytes"])
+                self.send_response(200); self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Length",str(len(data)))
+                self.send_header("Content-Disposition","attachment; filename=ebook.pdf")
+                self.end_headers(); return self.wfile.write(data)
+            return self.send_html(pagina("Aguardando pagamento","<h1>Pagamento ainda não confirmado</h1><p>Se já pagou, aguarde alguns segundos e recarregue esta página.</p>",a))
         if p.startswith("/capa/"):
             c=db(); l=c.execute("SELECT capa,capa_bytes FROM livros WHERE id=?",(p.split("/")[-1],)).fetchone(); c.close()
             if l and getv(l,"capa_bytes"):
@@ -270,6 +302,43 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urllib.parse.urlparse(self.path).path
         campos, arquivos = self.form()
+        if p == "/webhook/mercadopago":
+            try:
+                dados=json.loads(self._raw or b"{}")
+                pid=str((dados.get("data") or {}).get("id") or "")
+                if pid and MP_TOKEN:
+                    pag=mp_api("GET", f"/v1/payments/{pid}")
+                    if pag.get("status")=="approved":
+                        c=db(); c.execute("UPDATE vendas SET status='pago' WHERE pagamento_id=?",(pid,)); c.commit(); c.close()
+            except Exception:
+                pass
+            return self.send_html(b"ok")
+        if p.startswith("/comprar/"):
+            lid=p.split("/")[-1]
+            c=db(); l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(lid,)).fetchone(); c.close()
+            if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>"),404)
+            if not MP_TOKEN:
+                return self.send_html(pagina("Comprar","<p class=erro>Pix automático ainda não ativado. Compre pelo WhatsApp da loja.</p>"))
+            token=secrets.token_urlsafe(24)
+            try:
+                pag=mp_api("POST","/v1/payments",{
+                    "transaction_amount": round(float(l["preco"]),2),
+                    "description": l["titulo"], "payment_method_id": "pix",
+                    "payer": {"email": campos.get("email","")},
+                    "external_reference": token,
+                    "notification_url": "https://estante-autor.onrender.com/webhook/mercadopago"})
+            except Exception:
+                return self.send_html(pagina("Erro","<p class=erro>Não consegui gerar o Pix agora. Tente de novo.</p>"))
+            pid=str(pag.get("id",""))
+            c=db(); c.execute("INSERT INTO vendas(livro_id,valor,ganho,email,status,pagamento_id,token) VALUES(?,?,?,?,?,?,?)",
+                (l["id"], float(l["preco"]), GANHO, campos.get("email",""), "pendente", pid, token)); c.commit(); c.close()
+            tx=((pag.get("point_of_interaction") or {}).get("transaction_data") or {})
+            qr=tx.get("qr_code",""); img=tx.get("qr_code_base64","")
+            corpo=f"<h1>Pague com Pix</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
+            if img: corpo+=f"<p><img style='max-width:280px;width:100%' src='data:image/png;base64,{img}'></p>"
+            corpo+=f"<p>Copia e cola:</p><textarea rows=4 readonly>{html.escape(qr)}</textarea>"
+            corpo+=f"<p>Depois de pagar, <a href='/baixar/{token}'>clique aqui para baixar o ebook</a>. Guarde este link.</p></div>"
+            return self.send_html(pagina("Pague com Pix", corpo))
         if p == "/cadastrar":
             c = db()
             try:
