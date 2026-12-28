@@ -208,7 +208,8 @@ class H(BaseHTTPRequestHandler):
             cards = "".join(f"<div class=card><img src='/capa/{l['id']}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
                 f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
-                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else "") + "</div>" for l in livros)
+                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else "")
+                + f"<p><a href='/comprar/{l['id']}'><button>Comprar com Pix</button></a></p></div>" for l in livros)
             return self.send_html(pagina("Catálogo",
                 f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
         if p == "/painel":
