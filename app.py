@@ -420,7 +420,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/recuperar":
             c = db(); a = c.execute("SELECT * FROM autores WHERE email=?",
                                     (campos["email"].lower(),)).fetchone()
-            if a and getv(a,"recuperacao") and confere(campos["codigo"].strip().upper(), a["recuperacao"]):
+            if a and getv(a,"recuperacao") and confere("".join(ch for ch in campos["codigo"].upper() if ch.isalnum()), a["recuperacao"]):
                 novo = secrets.token_hex(4).upper()
                 c.execute("UPDATE autores SET senha=?, recuperacao=? WHERE id=?",
                           (hash_senha(campos["senha"]), hash_senha(novo), a["id"])); c.commit(); c.close()
