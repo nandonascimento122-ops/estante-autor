@@ -27,6 +27,7 @@ def init():
     os.makedirs(DATA, exist_ok=True)
     os.makedirs(os.path.join(UP, "capas"), exist_ok=True)
     os.makedirs(os.path.join(UP, "pdfs"), exist_ok=True)
+    os.makedirs(os.path.join(UP, "previas"), exist_ok=True)
     c = db()
     c.executescript("""
     CREATE TABLE IF NOT EXISTS autores(id INTEGER PRIMARY KEY, nome TEXT, email TEXT UNIQUE,
@@ -37,7 +38,10 @@ def init():
       status TEXT DEFAULT 'em_analise', criado TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS vendas(id INTEGER PRIMARY KEY, livro_id INTEGER, valor REAL,
       ganho REAL, criado TEXT DEFAULT CURRENT_TIMESTAMP);
-    """); c.commit(); c.close()
+    """)
+    cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
+    if "previa" not in cols: c.execute("ALTER TABLE livros ADD COLUMN previa TEXT")
+    c.commit(); c.close()
 
 def hash_senha(s, salt=None):
     salt = salt or secrets.token_hex(8)
@@ -83,6 +87,19 @@ def parse_multipart(body, ctype):
         else:
             campos[nome] = dados.decode(errors="ignore")
     return campos, arquivos
+
+
+def gera_previa(pdf_bytes, nome):
+    """Prévia pública: primeiras 5 páginas do PDF. Retorna nome ou None."""
+    try:
+        import io
+        from pypdf import PdfReader, PdfWriter
+        r=PdfReader(io.BytesIO(pdf_bytes)); w=PdfWriter()
+        for pg in r.pages[:5]: w.add_page(pg)
+        with open(os.path.join(UP,"previas",nome),"wb") as f: w.write(f)
+        return nome
+    except Exception:
+        return None
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -140,7 +157,8 @@ class H(BaseHTTPRequestHandler):
                 "ON a.id=l.autor_id WHERE l.status='publicado' ORDER BY l.id DESC").fetchall(); c.close()
             cards = "".join(f"<div class=card><img src='/uploads/capas/{html.escape(l['capa'])}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
-                f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b></div>" for l in livros)
+                f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
+                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if l['previa'] else "") + "</div>" for l in livros)
             return self.send_html(pagina("Catálogo",
                 f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
         if p == "/painel":
@@ -166,11 +184,23 @@ class H(BaseHTTPRequestHandler):
                 "Sinopse<textarea name=sinopse rows=4></textarea>"
                 f"Preço (mínimo R$ {PRECO_MIN:.2f})<input name=preco type=number step=0.01 min={PRECO_MIN} value=9.90 required>"
                 f"<p>Você ganha <b>R$ {GANHO:.2f} por venda</b>.</p>"
+                "<p>A amostra grátis das <b>primeiras 5 páginas</b> é gerada automaticamente do PDF. O PDF completo fica privado.</p>"
                 "Capa (JPG/PNG)<input name=capa type=file accept='image/*' required>"
                 "PDF do livro<input name=pdf type=file accept='application/pdf' required>"
                 "<label><input type=checkbox name=direitos required style='width:auto'> "
                 "Declaro que a obra é minha e tenho os direitos.</label><br><br>"
                 "<button>Enviar para publicação</button></form>", a))
+        if p.startswith("/previa/"):
+            c=db(); l=c.execute("SELECT previa FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
+            if l and l["previa"]:
+                fp=os.path.join(UP,"previas",os.path.basename(l["previa"]))
+                if os.path.exists(fp):
+                    data=open(fp,"rb").read()
+                    self.send_response(200); self.send_header("Content-Type","application/pdf")
+                    self.send_header("Content-Length",str(len(data)))
+                    self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
+                    self.end_headers(); return self.wfile.write(data)
+            return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
         if p.startswith("/uploads/capas/"):
             fn = os.path.basename(p); fp = os.path.join(UP, "capas", fn)
             if os.path.exists(fp):
@@ -208,11 +238,12 @@ class H(BaseHTTPRequestHandler):
             pdf_nome = secrets.token_hex(8) + ".pdf"
             open(os.path.join(UP, "capas", capa_nome), "wb").write(arquivos["capa"][1])
             open(os.path.join(UP, "pdfs", pdf_nome), "wb").write(arquivos["pdf"][1])
+            previa_nome = gera_previa(arquivos["pdf"][1], secrets.token_hex(8) + "-amostra.pdf")
             c = db()
-            c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,status) "
-                      "VALUES(?,?,?,?,?,?,?,?,'publicado')",
+            c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,previa,status) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,'publicado')",
                       (a["id"], campos["titulo"], campos.get("genero"), campos.get("faixa"),
-                       campos.get("sinopse"), preco, capa_nome, pdf_nome))
+                       campos.get("sinopse"), preco, capa_nome, pdf_nome, previa_nome))
             c.commit(); c.close()
             return self.redir("/catalogo")
         return self.send_html(pagina("404", "<h1>Não encontrado</h1>"), 404)

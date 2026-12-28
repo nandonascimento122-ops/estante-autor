@@ -1,4 +1,1 @@
-# Estante Plataforma do Autor — nenhuma dependência externa.
-# O app usa só a biblioteca padrão do Python (http.server + sqlite3).
-# Este arquivo existe para o Render reconhecer o projeto Python e rodar
-# o build command `pip install -r requirements.txt` sem instalar nada.
+pypdf
