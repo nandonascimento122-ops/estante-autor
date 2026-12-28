@@ -85,6 +85,7 @@ def parse_multipart(body, ctype):
     return campos, arquivos
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def autor(self):
         ck = SimpleCookie(self.headers.get("Cookie", ""))
@@ -95,6 +96,7 @@ class H(BaseHTTPRequestHandler):
     def send_html(self, b, code=200, extra=None):
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
         for k, v in (extra or []): self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
     def redir(self, url, extra=None):
@@ -109,6 +111,7 @@ class H(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         if p == "/healthz":  # health check do Render
             self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
             self.end_headers(); return self.wfile.write(b"ok")
         a = self.autor()
         if p == "/":
@@ -173,6 +176,7 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(fp):
                 data = open(fp, "rb").read()
                 self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers(); return self.wfile.write(data)
         return self.send_html(pagina("404", "<h1>Página não encontrada</h1>", a), 404)
 
