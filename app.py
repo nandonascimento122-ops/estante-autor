@@ -321,6 +321,23 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers(); return
+        if p == "/api/livros":  # vitrine "Novos autores" da loja principal
+            c = db(); livros = c.execute(
+                "SELECT l.id,l.titulo,l.preco,l.sinopse,a.nome autor FROM livros l JOIN autores a "
+                "ON a.id=l.autor_id WHERE l.status='publicado' AND l.store_id IS NULL "
+                "ORDER BY l.id DESC LIMIT 60").fetchall(); c.close()
+            base = "https://estante-autor.onrender.com"
+            dados = [{"id": l["id"], "titulo": l["titulo"], "autor": l["autor"],
+                      "preco": l["preco"], "sinopse": l["sinopse"] or "",
+                      "capa_url": f"{base}/capa/{l['id']}",
+                      "comprar_url": f"{base}/comprar/{l['id']}"} for l in livros]
+            corpo = json.dumps(dados, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json;charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers(); return self.wfile.write(corpo)
         registrar_visita(self.headers, self.client_address[0] if self.client_address else "", p)
         a = self.autor()
         if p == "/":
