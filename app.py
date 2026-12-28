@@ -525,14 +525,17 @@ class H(BaseHTTPRequestHandler):
                 aviso="<p class=ok>Pedido de saque registrado! Você recebe no Pix cadastrado.</p>"
             elif qs.get("saque",[""])[0]=="erro":
                 aviso=f"<p class=erro>Não deu para pedir o saque. Valor mínimo R$ {SAQUE_MIN:.2f} e no máximo o saldo disponível.</p>"
+            botao_saque = f"{t('pedir_saque')}: R$ {disponivel:.2f}".replace(".", ",")
             if disponivel >= SAQUE_MIN and (a["pix"] or "").strip():
                 form_saque=(f"<form method=post action=/saque>{t('valor_saque')}<input name=valor type=number "
                             f"step=0.01 min={SAQUE_MIN:.2f} max={disponivel:.2f} value={disponivel:.2f} required>"
-                            f"<button>{t('pedir_saque')}</button></form>")
+                            f"<button>{botao_saque}</button></form>")
             elif not (a["pix"] or "").strip():
-                form_saque=f"<p>{t('cadastre_pix')}</p>"
+                form_saque=(f"<p><button type=button disabled>{botao_saque}</button></p>"
+                            f"<p>{t('cadastre_pix')}</p>")
             else:
-                form_saque=f"<p>{t('saque_a_partir', v=SAQUE_MIN)}</p>"
+                form_saque=(f"<p><button type=button disabled>{botao_saque}</button></p>"
+                            f"<p>{t('saque_a_partir', v=SAQUE_MIN)}</p>")
             hist = "".join(f"<div class=card>Saque <b>R$ {float(sq['valor']):.2f}</b> — {html.escape(sq['status'])}"
                            f" — pedido em {html.escape(str(sq['criado'] or ''))}"
                            + (f" — pago em {html.escape(str(sq['pago_em']))}" if getv(sq,'pago_em') else "")
@@ -543,9 +546,9 @@ class H(BaseHTTPRequestHandler):
                 f"<h1>{t('ola')}, {html.escape(a['nome'])}</h1>{aviso}"
                 f"<div class=card>{t('ganhos')}: <b>R$ {ganho:.2f}</b><br>"
                 f"{t('em_saques')}: <b>R$ {reservado:.2f}</b><br>"
-                f"{t('saldo_disp')}: <b>R$ {disponivel:.2f}</b><br>"
-                f"{t('pix_cadastrada')}: <b>{html.escape(mascara_pix(a['pix']))}</b>"
-                f"{form_saque}</div>"
+                f"{t('saldo_disp')}: <b>R$ {disponivel:.2f}</b>"
+                f"{form_saque}"
+                f"{t('pix_cadastrada')}: <b>{html.escape(mascara_pix(a['pix']))}</b></div>"
                 f"<p><a href=/publicar><button>{t('publicar_novo')}</button></a></p>"
                 f"<h2>{t('hist_saques')}</h2>{hist or f'<p>{t("nenhum_saque")}</p>'}"
                 f"<h2>{t('meus_livros')}</h2>{linhas or f'<p>{t("nenhum_livro")}</p>'}", a))
