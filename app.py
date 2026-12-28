@@ -20,6 +20,10 @@ UP = os.path.join(DATA, "uploads")
 GANHO = 6.00
 PRECO_MIN = 9.90
 SAQUE_MIN = 30.00
+GENEROS = ["Infantil", "Romance", "Suspense", "Terror", "Ficção científica",
+           "Fantasia", "Aventura", "Autoajuda", "Poesia", "Crônicas", "Humor",
+           "Esporte", "Música", "Educação", "Religião", "Negócios", "História",
+           "Biografia", "Outros"]
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -323,12 +327,13 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); return
         if p == "/api/livros":  # vitrine "Novos autores" da loja principal
             c = db(); livros = c.execute(
-                "SELECT l.id,l.titulo,l.preco,l.sinopse,a.nome autor FROM livros l JOIN autores a "
+                "SELECT l.id,l.titulo,l.preco,l.sinopse,l.genero,l.faixa,a.nome autor FROM livros l JOIN autores a "
                 "ON a.id=l.autor_id WHERE l.status='publicado' AND l.store_id IS NULL "
                 "ORDER BY l.id DESC LIMIT 60").fetchall(); c.close()
             base = "https://estante-autor.onrender.com"
             dados = [{"id": l["id"], "titulo": l["titulo"], "autor": l["autor"],
                       "preco": l["preco"], "sinopse": l["sinopse"] or "",
+                      "genero": getv(l, "genero") or "", "faixa": getv(l, "faixa") or "",
                       "capa_url": f"{base}/capa/{l['id']}",
                       "comprar_url": f"{base}/comprar/{l['id']}"} for l in livros]
             corpo = json.dumps(dados, ensure_ascii=False).encode()
@@ -421,7 +426,8 @@ class H(BaseHTTPRequestHandler):
             if not a: return self.redir("/entrar")
             return self.send_html(pagina("Publicar livro",
                 "<h1>Publicar livro</h1><form method=post enctype=multipart/form-data class=card>"
-                "Título<input name=titulo required>Gênero<input name=genero>"
+                "Título<input name=titulo required>Gênero<select name=genero required>"
+                + "".join(f"<option>{html.escape(g)}</option>" for g in GENEROS) + "</select>"
                 "Faixa etária<input name=faixa placeholder='ex.: 3 a 6 anos'>"
                 "Sinopse<textarea name=sinopse rows=4></textarea>"
                 f"Preço (mínimo R$ {PRECO_MIN:.2f})<input name=preco type=number step=0.01 min={PRECO_MIN} value=9.90 required>"
@@ -913,7 +919,9 @@ class H(BaseHTTPRequestHandler):
             c = db()
             c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,previa,capa_bytes,pdf_bytes,previa_bytes,status) "
                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'publicado')",
-                      (a["id"], campos["titulo"], campos.get("genero"), campos.get("faixa"),
+                      (a["id"], campos["titulo"],
+                       campos.get("genero") if campos.get("genero") in GENEROS else "Outros",
+                       campos.get("faixa"),
                        campos.get("sinopse"), preco, capa_nome, pdf_nome, previa_nome,
                        arquivos["capa"][1], arquivos["pdf"][1], previa_bytes))
             c.commit(); c.close()
