@@ -165,7 +165,7 @@ TRADUCOES = {
  "trocar_senha": ("Trocar senha", "Change password", "Cambiar contraseña"),
  "sem_codigo": ("Sem código? Fale com a Estante pelo WhatsApp da loja.", "No code? Talk to Estante on the store WhatsApp.", "¿Sin código? Habla con Estante por el WhatsApp de la tienda."),
  "nenhum_livro": ("Nenhum livro ainda.", "No books yet.", "Ningún libro aún."),
- "amostra": ("{t('amostra')}", "Free preview (5 pages)", "Vista previa gratis (5 páginas)"),
+ "amostra": ("Amostra grátis (5 páginas)", "Free preview (5 pages)", "Vista previa gratis (5 páginas)"),
  "comprar_pix": ("Comprar com Pix", "Buy with Pix", "Comprar con Pix"),
  "comprar": ("Comprar", "Buy", "Comprar"),
  "ola": ("Olá", "Hello", "Hola"),
@@ -454,7 +454,9 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); return
         if p == "/api/livros":  # vitrine "Novos autores" da loja principal
             c = db(); livros = c.execute(
-                "SELECT l.id,l.titulo,l.preco,l.sinopse,l.genero,l.faixa,a.nome autor FROM livros l JOIN autores a "
+                "SELECT l.id,l.titulo,l.preco,l.sinopse,l.genero,l.faixa,l.amostra_url,"
+                "CASE WHEN l.previa_bytes IS NOT NULL OR l.pdf_bytes IS NOT NULL OR l.previa IS NOT NULL THEN 1 ELSE 0 END tem_previa,"
+                "a.nome autor FROM livros l JOIN autores a "
                 "ON a.id=l.autor_id WHERE l.status='publicado' AND l.store_id IS NULL "
                 "ORDER BY l.id DESC LIMIT 60").fetchall(); c.close()
             base = "https://estante-autor.onrender.com"
@@ -462,7 +464,8 @@ class H(BaseHTTPRequestHandler):
                       "preco": l["preco"], "sinopse": l["sinopse"] or "",
                       "genero": getv(l, "genero") or "", "faixa": getv(l, "faixa") or "",
                       "capa_url": f"{base}/capa/{l['id']}",
-                      "comprar_url": f"{base}/comprar/{l['id']}"} for l in livros]
+                      "comprar_url": f"{base}/comprar/{l['id']}",
+                      "previa_url": (getv(l, "amostra_url") or (f"{base}/previa/{l['id']}" if getv(l, "tem_previa") else ""))} for l in livros]
             corpo = json.dumps(dados, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json;charset=utf-8")
@@ -507,8 +510,7 @@ class H(BaseHTTPRequestHandler):
             cards = "".join(f"<div class=card><img src='/capa/{l['id']}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
                 f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
-                + (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>{t('amostra')}</a></p>" if getv(l,'amostra_url') else
-                   (f"<p><a href='/previa/{l['id']}' target=_blank>{t('amostra')}</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else ""))
+                + f"<p><a href='{html.escape(getv(l,'amostra_url') or ('/previa/'+str(l['id'])))}' target=_blank><button type=button>👀 {t('amostra')}</button></a></p>"
                 + f"<p><a href='/comprar/{l['id']}'><button>{t('comprar_pix')}</button></a></p></div>" for l in livros)
             return self.send_html(pagina("Catálogo",
                 f"<h1>{t('catalogo')}</h1><div class=grid>{cards or f'<p>{t("nenhum_livro")}</p>'}</div>", a))
@@ -569,7 +571,7 @@ class H(BaseHTTPRequestHandler):
                 f"{t('direitos')}</label><br><br>"
                 f"<button>{t('enviar_pub')}</button></form>", a))
         if p.startswith("/previa/"):
-            c=db(); l=c.execute("SELECT previa,previa_bytes FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
+            c=db(); l=c.execute("SELECT previa,previa_bytes,pdf_bytes FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
             if l and getv(l,"previa_bytes"):
                 data=blob(l["previa_bytes"])
                 self.send_response(200); self.send_header("Content-Type","application/pdf")
@@ -580,6 +582,13 @@ class H(BaseHTTPRequestHandler):
                 fp=os.path.join(UP,"previas",os.path.basename(l["previa"]))
                 if os.path.exists(fp):
                     data=open(fp,"rb").read()
+                    self.send_response(200); self.send_header("Content-Type","application/pdf")
+                    self.send_header("Content-Length",str(len(data)))
+                    self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
+                    self.end_headers(); return self.wfile.write(data)
+            if l and getv(l,"pdf_bytes"):
+                nome,data=gera_previa(blob(l["pdf_bytes"]), secrets.token_hex(8)+"-amostra.pdf")
+                if data:
                     self.send_response(200); self.send_header("Content-Type","application/pdf")
                     self.send_header("Content-Length",str(len(data)))
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
@@ -709,8 +718,7 @@ class H(BaseHTTPRequestHandler):
                 l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone()
             c.close()
             if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>",a),404)
-            amostra = (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>{t('amostra')}</a></p>"
-                       if getv(l,'amostra_url') else "")
+            amostra = f"<p><a href='{html.escape(getv(l,'amostra_url') or ('/previa/'+str(l['id'])))}' target=_blank><button type=button>👀 {t('amostra')}</button></a></p>"
             return self.send_html(pagina("Comprar",
                 f"<h1>{html.escape(l['titulo'])}</h1><div class=card>"
                 f"<p><img src='/capa/{l['id']}' alt='' style='width:180px;max-width:100%;border-radius:10px'></p>"
