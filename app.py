@@ -20,8 +20,35 @@ UP = os.path.join(DATA, "uploads")
 GANHO = 6.00
 PRECO_MIN = 9.90
 
-def db():
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+class Conn:
+    """Mesma interface para SQLite (local) e Postgres/Neon (produção permanente)."""
+    def __init__(self):
+        if PG:
+            import psycopg
+            from psycopg.rows import dict_row
+            self.c = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        else:
+            self.c = sqlite3.connect(DB); self.c.row_factory = sqlite3.Row
+    def execute(self, sql, args=()):
+        if PG: sql = sql.replace("?", "%s")
+        return self.c.execute(sql, args)
+    def executescript(self, sql):
+        for stmt in sql.split(";"):
+            if stmt.strip(): self.execute(stmt)
+    def commit(self): self.c.commit()
+    def close(self): self.c.close()
+
+def db(): return Conn()
+
+def getv(row,k):
+    try: return row[k]
+    except Exception: return None
+
+def blob(v):
+    return bytes(v) if v is not None else None
 
 def init():
     os.makedirs(DATA, exist_ok=True)
@@ -29,18 +56,26 @@ def init():
     os.makedirs(os.path.join(UP, "pdfs"), exist_ok=True)
     os.makedirs(os.path.join(UP, "previas"), exist_ok=True)
     c = db()
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS autores(id INTEGER PRIMARY KEY, nome TEXT, email TEXT UNIQUE,
+    idpk = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY"
+    bytet = "BYTEA" if PG else "BLOB"
+    c.executescript(f"""
+    CREATE TABLE IF NOT EXISTS autores(id {idpk}, nome TEXT, email TEXT UNIQUE,
       senha TEXT, pix TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS sessoes(token TEXT PRIMARY KEY, autor_id INTEGER);
-    CREATE TABLE IF NOT EXISTS livros(id INTEGER PRIMARY KEY, autor_id INTEGER, titulo TEXT,
-      genero TEXT, faixa TEXT, sinopse TEXT, preco REAL, capa TEXT, pdf TEXT,
+    CREATE TABLE IF NOT EXISTS livros(id {idpk}, autor_id INTEGER, titulo TEXT,
+      genero TEXT, faixa TEXT, sinopse TEXT, preco REAL, capa TEXT, pdf TEXT, previa TEXT,
+      capa_bytes {bytet}, pdf_bytes {bytet}, previa_bytes {bytet},
       status TEXT DEFAULT 'em_analise', criado TEXT DEFAULT CURRENT_TIMESTAMP);
-    CREATE TABLE IF NOT EXISTS vendas(id INTEGER PRIMARY KEY, livro_id INTEGER, valor REAL,
+    CREATE TABLE IF NOT EXISTS vendas(id {idpk}, livro_id INTEGER, valor REAL,
       ganho REAL, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     """)
-    cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
-    if "previa" not in cols: c.execute("ALTER TABLE livros ADD COLUMN previa TEXT")
+    if not PG:
+        cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
+        for col,typ in [("previa","TEXT"),("capa_bytes","BLOB"),("pdf_bytes","BLOB"),("previa_bytes","BLOB")]:
+            if col not in cols: c.execute(f"ALTER TABLE livros ADD COLUMN {col} {typ}")
+    else:
+        for col in ["previa TEXT","capa_bytes BYTEA","pdf_bytes BYTEA","previa_bytes BYTEA"]:
+            c.execute(f"ALTER TABLE livros ADD COLUMN IF NOT EXISTS {col}")
     c.commit(); c.close()
 
 def hash_senha(s, salt=None):
@@ -90,16 +125,17 @@ def parse_multipart(body, ctype):
 
 
 def gera_previa(pdf_bytes, nome):
-    """Prévia pública: primeiras 5 páginas do PDF. Retorna nome ou None."""
+    """Prévia pública: primeiras 5 páginas do PDF. Retorna (nome, bytes) ou (None,None)."""
     try:
         import io
         from pypdf import PdfReader, PdfWriter
         r=PdfReader(io.BytesIO(pdf_bytes)); w=PdfWriter()
         for pg in r.pages[:5]: w.add_page(pg)
-        with open(os.path.join(UP,"previas",nome),"wb") as f: w.write(f)
-        return nome
+        buf=io.BytesIO(); w.write(buf); data=buf.getvalue()
+        with open(os.path.join(UP,"previas",nome),"wb") as f: f.write(data)
+        return nome, data
     except Exception:
-        return None
+        return None, None
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -155,10 +191,10 @@ class H(BaseHTTPRequestHandler):
         if p == "/catalogo":
             c = db(); livros = c.execute("SELECT l.*,a.nome autor FROM livros l JOIN autores a "
                 "ON a.id=l.autor_id WHERE l.status='publicado' ORDER BY l.id DESC").fetchall(); c.close()
-            cards = "".join(f"<div class=card><img src='/uploads/capas/{html.escape(l['capa'])}'>"
+            cards = "".join(f"<div class=card><img src='/capa/{l['id']}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
                 f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
-                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if l['previa'] else "") + "</div>" for l in livros)
+                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else "") + "</div>" for l in livros)
             return self.send_html(pagina("Catálogo",
                 f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
         if p == "/painel":
@@ -191,7 +227,13 @@ class H(BaseHTTPRequestHandler):
                 "Declaro que a obra é minha e tenho os direitos.</label><br><br>"
                 "<button>Enviar para publicação</button></form>", a))
         if p.startswith("/previa/"):
-            c=db(); l=c.execute("SELECT previa FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
+            c=db(); l=c.execute("SELECT previa,previa_bytes FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
+            if l and getv(l,"previa_bytes"):
+                data=blob(l["previa_bytes"])
+                self.send_response(200); self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Length",str(len(data)))
+                self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
+                self.end_headers(); return self.wfile.write(data)
             if l and l["previa"]:
                 fp=os.path.join(UP,"previas",os.path.basename(l["previa"]))
                 if os.path.exists(fp):
@@ -201,6 +243,21 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
                     self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
+        if p.startswith("/capa/"):
+            c=db(); l=c.execute("SELECT capa,capa_bytes FROM livros WHERE id=?",(p.split("/")[-1],)).fetchone(); c.close()
+            if l and getv(l,"capa_bytes"):
+                data=blob(l["capa_bytes"])
+                self.send_response(200); self.send_header("Content-Type","image/jpeg")
+                self.send_header("Content-Length",str(len(data)))
+                self.end_headers(); return self.wfile.write(data)
+            if l and l["capa"]:
+                fp=os.path.join(UP,"capas",os.path.basename(l["capa"]))
+                if os.path.exists(fp):
+                    data=open(fp,"rb").read()
+                    self.send_response(200); self.send_header("Content-Type","image/jpeg")
+                    self.send_header("Content-Length",str(len(data)))
+                    self.end_headers(); return self.wfile.write(data)
+            return self.send_html(pagina("404","<h1>Capa não encontrada</h1>",a),404)
         if p.startswith("/uploads/capas/"):
             fn = os.path.basename(p); fp = os.path.join(UP, "capas", fn)
             if os.path.exists(fp):
@@ -216,10 +273,15 @@ class H(BaseHTTPRequestHandler):
         if p == "/cadastrar":
             c = db()
             try:
-                cur = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?)",
-                    (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"]))
-                c.commit(); aid = cur.lastrowid
-            except sqlite3.IntegrityError:
+                if PG:
+                    aid = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?) RETURNING id",
+                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"])).fetchone()["id"]
+                else:
+                    cur = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?)",
+                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"]))
+                    aid = cur.lastrowid
+                c.commit()
+            except Exception:
                 return self.send_html(pagina("Erro", "<p class=erro>E-mail já cadastrado.</p>"))
             finally: c.close()
             return self._sessao(aid)
@@ -238,12 +300,13 @@ class H(BaseHTTPRequestHandler):
             pdf_nome = secrets.token_hex(8) + ".pdf"
             open(os.path.join(UP, "capas", capa_nome), "wb").write(arquivos["capa"][1])
             open(os.path.join(UP, "pdfs", pdf_nome), "wb").write(arquivos["pdf"][1])
-            previa_nome = gera_previa(arquivos["pdf"][1], secrets.token_hex(8) + "-amostra.pdf")
+            previa_nome, previa_bytes = gera_previa(arquivos["pdf"][1], secrets.token_hex(8) + "-amostra.pdf")
             c = db()
-            c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,previa,status) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,'publicado')",
+            c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,previa,capa_bytes,pdf_bytes,previa_bytes,status) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'publicado')",
                       (a["id"], campos["titulo"], campos.get("genero"), campos.get("faixa"),
-                       campos.get("sinopse"), preco, capa_nome, pdf_nome, previa_nome))
+                       campos.get("sinopse"), preco, capa_nome, pdf_nome, previa_nome,
+                       arquivos["capa"][1], arquivos["pdf"][1], previa_bytes))
             c.commit(); c.close()
             return self.redir("/catalogo")
         return self.send_html(pagina("404", "<h1>Não encontrado</h1>"), 404)
