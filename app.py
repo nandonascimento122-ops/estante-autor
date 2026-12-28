@@ -60,7 +60,7 @@ def init():
     bytet = "BYTEA" if PG else "BLOB"
     c.executescript(f"""
     CREATE TABLE IF NOT EXISTS autores(id {idpk}, nome TEXT, email TEXT UNIQUE,
-      senha TEXT, pix TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+      senha TEXT, pix TEXT, recuperacao TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS sessoes(token TEXT PRIMARY KEY, autor_id INTEGER);
     CREATE TABLE IF NOT EXISTS livros(id {idpk}, autor_id INTEGER, titulo TEXT,
       genero TEXT, faixa TEXT, sinopse TEXT, preco REAL, capa TEXT, pdf TEXT, previa TEXT,
@@ -74,6 +74,8 @@ def init():
         cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
         for col,typ in [("previa","TEXT"),("capa_bytes","BLOB"),("pdf_bytes","BLOB"),("previa_bytes","BLOB")]:
             if col not in cols: c.execute(f"ALTER TABLE livros ADD COLUMN {col} {typ}")
+        acols=[r[1] for r in c.execute("PRAGMA table_info(autores)")]
+        if "recuperacao" not in acols: c.execute("ALTER TABLE autores ADD COLUMN recuperacao TEXT")
         vcols=[r[1] for r in c.execute("PRAGMA table_info(vendas)")]
         for col in ["email","status","pagamento_id","token"]:
             if col not in vcols: c.execute(f"ALTER TABLE vendas ADD COLUMN {col} TEXT")
@@ -82,6 +84,7 @@ def init():
             c.execute(f"ALTER TABLE livros ADD COLUMN IF NOT EXISTS {col}")
         for col in ["email TEXT","status TEXT DEFAULT 'pendente'","pagamento_id TEXT","token TEXT"]:
             c.execute(f"ALTER TABLE vendas ADD COLUMN IF NOT EXISTS {col}")
+        c.execute("ALTER TABLE autores ADD COLUMN IF NOT EXISTS recuperacao TEXT")
     c.commit(); c.close()
 
 def hash_senha(s, salt=None):
@@ -201,7 +204,15 @@ class H(BaseHTTPRequestHandler):
                 "<h1>Entrar</h1><form method=post class=card>"
                 "E-mail<input name=email type=email required>"
                 "Senha<input name=senha type=password required>"
-                "<button>Entrar</button></form>", a))
+                "<button>Entrar</button><p><a href=/recuperar>Esqueci minha senha</a></p></form>", a))
+        if p == "/recuperar":
+            return self.send_html(pagina("Recuperar senha",
+                "<h1>Recuperar senha</h1><form method=post class=card>"
+                "E-mail<input name=email type=email required>"
+                "Código de recuperação (recebido ao criar conta)<input name=codigo required>"
+                "Nova senha<input name=senha type=password required minlength=6>"
+                "<button>Trocar senha</button>"
+                "<p>Sem código? Fale com a Estante pelo WhatsApp da loja.</p></form>", a))
         if p == "/sair":
             return self.redir("/", [("Set-Cookie", "sessao=; Max-Age=0; Path=/")])
         if p == "/catalogo":
@@ -380,19 +391,45 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(pagina("Pague com Pix", corpo))
         if p == "/cadastrar":
             c = db()
+            codigo = secrets.token_hex(4).upper()
             try:
                 if PG:
-                    aid = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?) RETURNING id",
-                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"])).fetchone()["id"]
+                    aid = c.execute("INSERT INTO autores(nome,email,senha,pix,recuperacao) VALUES(?,?,?,?,?) RETURNING id",
+                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"], hash_senha(codigo))).fetchone()["id"]
                 else:
-                    cur = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?)",
-                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"]))
+                    cur = c.execute("INSERT INTO autores(nome,email,senha,pix,recuperacao) VALUES(?,?,?,?,?)",
+                        (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"], hash_senha(codigo)))
                     aid = cur.lastrowid
                 c.commit()
             except Exception:
                 return self.send_html(pagina("Erro", "<p class=erro>E-mail já cadastrado.</p>"))
             finally: c.close()
-            return self._sessao(aid)
+            token_s = secrets.token_urlsafe(24)
+            c = db(); c.execute("INSERT INTO sessoes(token,autor_id) VALUES(?,?)", (token_s, aid)); c.commit(); c.close()
+            corpo = pagina("Conta criada",
+                "<h1>Conta criada!</h1><div class=card>"
+                "<p><b>Guarde seu código de recuperação:</b></p>"
+                f"<p style='font-size:28px;font-weight:800'>{codigo}</p>"
+                "<p>Se esquecer a senha, use esse código em Esqueci minha senha.</p>"
+                "<p><a href=/painel><button>Ir para meu painel</button></a></p></div>")
+            data = corpo.encode()
+            self.send_response(200); self.send_header("Content-Type","text/html;charset=utf-8")
+            self.send_header("Content-Length",str(len(data)))
+            self.send_header("Set-Cookie", f"sessao={token_s}; Path=/; HttpOnly")
+            self.end_headers(); return self.wfile.write(data)
+        if p == "/recuperar":
+            c = db(); a = c.execute("SELECT * FROM autores WHERE email=?",
+                                    (campos["email"].lower(),)).fetchone()
+            if a and getv(a,"recuperacao") and confere(campos["codigo"].strip().upper(), a["recuperacao"]):
+                novo = secrets.token_hex(4).upper()
+                c.execute("UPDATE autores SET senha=?, recuperacao=? WHERE id=?",
+                          (hash_senha(campos["senha"]), hash_senha(novo), a["id"])); c.commit(); c.close()
+                return self.send_html(pagina("Senha trocada",
+                    "<h1>Senha trocada!</h1><div class=card><p>Novo código de recuperação:</p>"
+                    f"<p style='font-size:28px;font-weight:800'>{novo}</p>"
+                    "<p><a href=/entrar><button>Entrar</button></a></p></div>"))
+            c.close()
+            return self.send_html(pagina("Recuperar", "<p class=erro>E-mail ou código incorretos.</p>"))
         if p == "/entrar":
             c = db(); a = c.execute("SELECT * FROM autores WHERE email=?",
                                     (campos["email"].lower(),)).fetchone(); c.close()
