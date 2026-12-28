@@ -412,7 +412,7 @@ class H(BaseHTTPRequestHandler):
                 f"<p style='font-size:28px;font-weight:800'>{codigo}</p>"
                 "<p>Se esquecer a senha, use esse código em Esqueci minha senha.</p>"
                 "<p><a href=/painel><button>Ir para meu painel</button></a></p></div>")
-            data = corpo.encode()
+            data = corpo if isinstance(corpo, bytes) else corpo.encode()
             self.send_response(200); self.send_header("Content-Type","text/html;charset=utf-8")
             self.send_header("Content-Length",str(len(data)))
             self.send_header("Set-Cookie", f"sessao={token_s}; Path=/; HttpOnly")
