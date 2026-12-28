@@ -6,7 +6,7 @@ Local:  python3 app.py            -> http://localhost:8765
 Render: start command `python app.py`; a porta vem da variável PORT.
 Dados:  DATA_DIR (opcional) aponta banco+uploads para um disco persistente.
 """
-import sqlite3, hashlib, secrets, os, html, urllib.parse, re, json, urllib.request
+import sqlite3, hashlib, secrets, os, html, urllib.parse, re, json, urllib.request, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 
@@ -135,18 +135,140 @@ def is_admin(autor):
 def brl(v):
     return "R$ " + f"{float(v or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
-def pagina(titulo, corpo, autor=None):
-    nav = '<a href="https://converterfoto.com.br/">← Voltar para a loja</a> <a href="/">Estante Autor</a> <a href="/catalogo">Catálogo</a>'
-    if autor:
-        nav += ' <a href="/painel">Meu painel</a>'
-        if is_admin(autor): nav += ' <a href="/admin-painel">Admin</a>'
-        nav += ' <a href="/sair">Sair</a>'
+# --- Tradução PT/EN/ES da interface (?lang=en|es ou cookie estante_lang) ---
+# Títulos/sinopses dos livros permanecem no original.
+_LOCAL = threading.local()
+TRADUCOES = {
+ "voltar_loja": ("← Voltar para a loja", "← Back to the store", "← Volver a la tienda"),
+ "catalogo": ("Catálogo", "Catalog", "Catálogo"),
+ "painel": ("Meu painel", "My dashboard", "Mi panel"),
+ "sair": ("Sair", "Sign out", "Salir"),
+ "entrar": ("Entrar", "Sign in", "Entrar"),
+ "criar_conta": ("Criar conta", "Create account", "Crear cuenta"),
+ "criar_gratis": ("Criar conta grátis", "Create free account", "Crear cuenta gratis"),
+ "publique_titulo": ("Publique seu livro", "Publish your book", "Publica tu libro"),
+ "publique_h1": ("Publique seu livro na Estante", "Publish your book on Estante", "Publica tu libro en Estante"),
+ "publique_texto": ("Crie sua conta, envie capa e PDF, escolha o preço e seu livro entra no catálogo.",
+   "Create your account, upload cover and PDF, set the price and your book joins the catalog.",
+   "Crea tu cuenta, sube portada y PDF, elige el precio y tu libro entra al catálogo."),
+ "ganha_venda": ("Você ganha <b>R$ {v:.2f} por venda</b>, pago por Pix. Sem taxa, sem exclusividade.",
+   "You earn <b>R$ {v:.2f} per sale</b>, paid via Pix. No fee, no exclusivity.",
+   "Ganas <b>R$ {v:.2f} por venta</b>, pagados por Pix. Sin cuota, sin exclusividad."),
+ "criar_autor": ("Criar conta de autor", "Create author account", "Crear cuenta de autor"),
+ "nome": ("Nome", "Name", "Nombre"),
+ "senha": ("Senha", "Password", "Contraseña"),
+ "chave_pix_receber": ("Chave Pix (para receber)", "Pix key (to receive payments)", "Clave Pix (para recibir)"),
+ "esqueci": ("Esqueci minha senha", "I forgot my password", "Olvidé mi contraseña"),
+ "recuperar": ("Recuperar senha", "Recover password", "Recuperar contraseña"),
+ "codigo_rec": ("Código de recuperação (recebido ao criar conta)", "Recovery code (given when you created the account)", "Código de recuperación (recibido al crear la cuenta)"),
+ "nova_senha": ("Nova senha", "New password", "Nueva contraseña"),
+ "trocar_senha": ("Trocar senha", "Change password", "Cambiar contraseña"),
+ "sem_codigo": ("Sem código? Fale com a Estante pelo WhatsApp da loja.", "No code? Talk to Estante on the store WhatsApp.", "¿Sin código? Habla con Estante por el WhatsApp de la tienda."),
+ "nenhum_livro": ("Nenhum livro ainda.", "No books yet.", "Ningún libro aún."),
+ "amostra": ("{t('amostra')}", "Free preview (5 pages)", "Vista previa gratis (5 páginas)"),
+ "comprar_pix": ("Comprar com Pix", "Buy with Pix", "Comprar con Pix"),
+ "comprar": ("Comprar", "Buy", "Comprar"),
+ "ola": ("Olá", "Hello", "Hola"),
+ "ganhos": ("Ganhos acumulados", "Total earnings", "Ganancias acumuladas"),
+ "em_saques": ("Em saques (pendentes/pagos)", "In withdrawals (pending/paid)", "En retiros (pendientes/pagados)"),
+ "saldo_disp": ("Saldo disponível para saque", "Available balance", "Saldo disponible para retirar"),
+ "pix_cadastrada": ("Chave Pix cadastrada", "Registered Pix key", "Clave Pix registrada"),
+ "valor_saque": ("Valor do saque (R$)", "Withdrawal amount (R$)", "Valor del retiro (R$)"),
+ "pedir_saque": ("Pedir saque Pix", "Request Pix withdrawal", "Pedir retiro Pix"),
+ "cadastre_pix": ("Cadastre uma chave Pix para poder sacar.", "Register a Pix key to withdraw.", "Registra una clave Pix para poder retirar."),
+ "saque_a_partir": ("Saque a partir de R$ {v:.2f} de saldo disponível.", "Withdrawals from R$ {v:.2f} of available balance.", "Retiros desde R$ {v:.2f} de saldo disponible."),
+ "publicar_novo": ("Publicar novo livro", "Publish a new book", "Publicar un libro nuevo"),
+ "hist_saques": ("Histórico de saques", "Withdrawal history", "Historial de retiros"),
+ "nenhum_saque": ("Nenhum saque ainda.", "No withdrawals yet.", "Ningún retiro aún."),
+ "meus_livros": ("Meus livros", "My books", "Mis libros"),
+ "publicar_livro": ("Publicar livro", "Publish book", "Publicar libro"),
+ "titulo": ("Título", "Title", "Título"),
+ "genero": ("Gênero", "Genre", "Género"),
+ "faixa": ("Faixa etária", "Age range", "Edad recomendada"),
+ "faixa_ex": ("ex.: 3 a 6 anos", "e.g. ages 3 to 6", "ej.: 3 a 6 años"),
+ "sinopse": ("Sinopse", "Synopsis", "Sinopsis"),
+ "preco_min": ("Preço (mínimo R$ {v:.2f})", "Price (minimum R$ {v:.2f})", "Precio (mínimo R$ {v:.2f})"),
+ "ganha_venda_curto": ("Você ganha <b>R$ {v:.2f} por venda</b>.", "You earn <b>R$ {v:.2f} per sale</b>.", "Ganas <b>R$ {v:.2f} por venta</b>."),
+ "amostra_auto": ("A amostra grátis das <b>primeiras 5 páginas</b> é gerada automaticamente do PDF. O PDF completo fica privado.",
+   "The free preview of the <b>first 5 pages</b> is generated automatically from the PDF. The full PDF stays private.",
+   "La vista previa gratis de las <b>primeras 5 páginas</b> se genera automáticamente del PDF. El PDF completo queda privado."),
+ "capa": ("Capa (JPG/PNG)", "Cover (JPG/PNG)", "Portada (JPG/PNG)"),
+ "pdf_livro": ("PDF do livro", "Book PDF", "PDF del libro"),
+ "direitos": ("Declaro que a obra é minha e tenho os direitos.", "I declare the work is mine and I hold the rights.", "Declaro que la obra es mía y tengo los derechos."),
+ "enviar_pub": ("Enviar para publicação", "Submit for publication", "Enviar para publicación"),
+ "finalizar": ("Finalizar compra", "Checkout", "Finalizar compra"),
+ "total": ("Total", "Total", "Total"),
+ "pix_baixa_varios": ("Pagamento por Pix. Depois de pagar, você baixa os ebooks aqui mesmo.",
+   "Pay with Pix. After paying, you download the ebooks right here.",
+   "Pago por Pix. Después de pagar, descargas los ebooks aquí mismo."),
+ "pix_baixa_um": ("Pagamento por Pix. Depois de pagar, você baixa o ebook aqui mesmo.",
+   "Pay with Pix. After paying, you download the ebook right here.",
+   "Pago por Pix. Después de pagar, descargas el ebook aquí mismo."),
+ "seu_nome": ("Seu nome", "Your name", "Tu nombre"),
+ "seu_email": ("Seu e-mail", "Your email", "Tu correo"),
+ "seu_cpf": ("Seu CPF (só números)", "Your CPF (numbers only)", "Tu CPF (solo números)"),
+ "gerar_pix": ("Gerar Pix", "Generate Pix", "Generar Pix"),
+ "prefere_ajuda": ("Prefere ajuda?", "Prefer help?", "¿Prefieres ayuda?"),
+ "comprar_whats": ("Comprar pelo WhatsApp", "Buy via WhatsApp", "Comprar por WhatsApp"),
+ "pag_confirmado": ("Pagamento confirmado!", "Payment confirmed!", "¡Pago confirmado!"),
+ "baixar": ("Baixar", "Download", "Descargar"),
+ "guarde_link": ("Guarde este link para baixar de novo.", "Keep this link to download again.", "Guarda este enlace para descargar de nuevo."),
+ "aguardando": ("Aguardando pagamento", "Waiting for payment", "Esperando el pago"),
+ "aguardando_texto": ("Pague o Pix e recarregue esta página. O ebook só libera depois da confirmação.",
+   "Pay the Pix and reload this page. The ebook unlocks only after confirmation.",
+   "Paga el Pix y recarga esta página. El ebook se libera solo tras la confirmación."),
+ "ja_paguei": ("Já paguei, conferir", "I paid, check now", "Ya pagué, verificar"),
+ "nao_encontrado": ("Não encontrado", "Not found", "No encontrado"),
+ "livro_nao_encontrado": ("Livro não encontrado", "Book not found", "Libro no encontrado"),
+ "pedido": ("Pedido", "Order", "Pedido"),
+}
+TITULOS = {"Publique seu livro": "publique_titulo", "Criar conta": "criar_conta",
+ "Entrar": "entrar", "Recuperar senha": "recuperar", "Catálogo": "catalogo",
+ "Meu painel": "painel", "Publicar livro": "publicar_livro", "Comprar": "comprar",
+ "Pedido": "pedido", "Pagamento confirmado": "pag_confirmado",
+ "Aguardando pagamento": "aguardando"}
+
+def lang_atual():
+    return getattr(_LOCAL, "lang", "pt")
+
+def t(chave, **kw):
+    txt = TRADUCOES[chave][{"pt": 0, "en": 1, "es": 2}[lang_atual()]]
+    return txt.format(**kw) if kw else txt
+
+def definir_lang(handler):
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+    lang = (qs.get("lang", [""])[0] or "").lower()
+    if lang in ("pt", "en", "es"):
+        _LOCAL.lang = lang
+        handler._set_lang = lang
     else:
-        nav += ' <a href="/entrar">Entrar</a> <a href="/cadastrar">Criar conta</a>'
-    return f"<!DOCTYPE html><html lang=pt-BR><head><meta charset=utf-8>" \
+        ck = SimpleCookie(handler.headers.get("Cookie", ""))
+        salvo = ck["estante_lang"].value.lower() if "estante_lang" in ck else "pt"
+        _LOCAL.lang = salvo if salvo in ("pt", "en", "es") else "pt"
+        handler._set_lang = None
+    return _LOCAL.lang
+
+
+def pagina(titulo, corpo, autor=None):
+    lang = lang_atual()
+    q = "" if lang == "pt" else f"?lang={lang}"
+    nav = (f'<a href="https://converterfoto.com.br/">{t("voltar_loja")}</a> '
+           f'<a href="/{q}">Estante Autor</a> <a href="/catalogo{q}">{t("catalogo")}</a>')
+    if autor:
+        nav += f' <a href="/painel{q}">{t("painel")}</a>'
+        if is_admin(autor): nav += ' <a href="/admin-painel">Admin</a>'
+        nav += f' <a href="/sair">{t("sair")}</a>'
+    else:
+        nav += f' <a href="/entrar{q}">{t("entrar")}</a> <a href="/cadastrar{q}">{t("criar_conta")}</a>'
+    sel = " ".join(
+        f'<a href="?lang={l}"{" style=color:#fff" if l == lang else ""}>{l.upper()}</a>'
+        for l in ("pt", "en", "es"))
+    nav += f' <span style="margin-left:auto">{sel}</span>'
+    titulo_t = t(TITULOS[titulo]) if titulo in TITULOS else titulo
+    return f"<!DOCTYPE html><html lang={'pt-BR' if lang == 'pt' else lang}><head><meta charset=utf-8>" \
            f"<meta name=viewport content='width=device-width,initial-scale=1'>" \
-           f"<title>{html.escape(titulo)} — Estante</title><style>{CSS}</style></head>" \
-           f"<body><header>{nav}</header><main>{corpo}</main></body></html>".encode()
+           f"<title>{html.escape(titulo_t)} — Estante</title><style>{CSS}</style></head>" \
+           f"<body><header style='display:flex;gap:16px;align-items:center;flex-wrap:wrap'>{nav}</header><main>{corpo}</main></body></html>".encode()
 
 def parse_multipart(body, ctype):
     boundary = ctype.split("boundary=")[-1].strip().encode()
@@ -295,10 +417,14 @@ class H(BaseHTTPRequestHandler):
         token = ck["sessao"].value if "sessao" in ck else ""
         return hashlib.sha256(("csrf:" + token).encode()).hexdigest()[:32]
     def send_html(self, b, code=200, extra=None):
+        extra = list(extra or [])
+        if getattr(self, "_set_lang", None):
+            extra.append(("Set-Cookie", f"estante_lang={self._set_lang}; Path=/; Max-Age=31536000"))
+            self._set_lang = None
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
-        for k, v in (extra or []): self.send_header(k, v)
+        for k, v in extra: self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
     def redir(self, url, extra=None):
         self.send_html(b"", 302, [("Location", url)] + (extra or []))
@@ -309,6 +435,7 @@ class H(BaseHTTPRequestHandler):
         return dict(urllib.parse.parse_qsl(body.decode())), {}
 
     def do_GET(self):
+        definir_lang(self)
         p = urllib.parse.urlparse(self.path).path
         if p == "/healthz":  # health check do Render
             self.send_response(200); self.send_header("Content-Type", "text/plain")
@@ -347,31 +474,31 @@ class H(BaseHTTPRequestHandler):
         a = self.autor()
         if p == "/":
             return self.send_html(pagina("Publique seu livro",
-                "<h1>Publique seu livro na Estante</h1><div class=card>"
-                "<p>Crie sua conta, envie capa e PDF, escolha o preço e seu livro entra no catálogo.</p>"
-                f"<p>Você ganha <b>R$ {GANHO:.2f} por venda</b>, pago por Pix. Sem taxa, sem exclusividade.</p>"
-                "<p><a href=/cadastrar><button>Criar conta grátis</button></a></p></div>", a))
+                f"<h1>{t('publique_h1')}</h1><div class=card>"
+                f"<p>{t('publique_texto')}</p>"
+                f"<p>{t('ganha_venda', v=GANHO)}</p>"
+                f"<p><a href=/cadastrar><button>{t('criar_gratis')}</button></a></p></div>", a))
         if p == "/cadastrar":
             return self.send_html(pagina("Criar conta",
-                "<h1>Criar conta de autor</h1><form method=post class=card>"
-                "Nome<input name=nome required>E-mail<input name=email type=email required>"
-                "Senha<input name=senha type=password required minlength=6>"
-                "Chave Pix (para receber)<input name=pix required>"
-                "<button>Criar conta</button></form>", a))
+                f"<h1>{t('criar_autor')}</h1><form method=post class=card>"
+                f"{t('nome')}<input name=nome required>E-mail<input name=email type=email required>"
+                f"{t('senha')}<input name=senha type=password required minlength=6>"
+                f"{t('chave_pix_receber')}<input name=pix required>"
+                f"<button>{t('criar_conta')}</button></form>", a))
         if p == "/entrar":
             return self.send_html(pagina("Entrar",
-                "<h1>Entrar</h1><form method=post class=card>"
+                f"<h1>{t('entrar')}</h1><form method=post class=card>"
                 "E-mail<input name=email type=email required>"
-                "Senha<input name=senha type=password required>"
-                "<button>Entrar</button><p><a href=/recuperar>Esqueci minha senha</a></p></form>", a))
+                f"{t('senha')}<input name=senha type=password required>"
+                f"<button>{t('entrar')}</button><p><a href=/recuperar>{t('esqueci')}</a></p></form>", a))
         if p == "/recuperar":
             return self.send_html(pagina("Recuperar senha",
-                "<h1>Recuperar senha</h1><form method=post class=card>"
+                f"<h1>{t('recuperar')}</h1><form method=post class=card>"
                 "E-mail<input name=email type=email required>"
-                "Código de recuperação (recebido ao criar conta)<input name=codigo required>"
-                "Nova senha<input name=senha type=password required minlength=6>"
-                "<button>Trocar senha</button>"
-                "<p>Sem código? Fale com a Estante pelo WhatsApp da loja.</p></form>", a))
+                f"{t('codigo_rec')}<input name=codigo required>"
+                f"{t('nova_senha')}<input name=senha type=password required minlength=6>"
+                f"<button>{t('trocar_senha')}</button>"
+                f"<p>{t('sem_codigo')}</p></form>", a))
         if p == "/sair":
             return self.redir("/", [("Set-Cookie", "sessao=; Max-Age=0; Path=/")])
         if p == "/catalogo":
@@ -380,11 +507,11 @@ class H(BaseHTTPRequestHandler):
             cards = "".join(f"<div class=card><img src='/capa/{l['id']}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
                 f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
-                + (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if getv(l,'amostra_url') else
-                   (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else ""))
-                + f"<p><a href='/comprar/{l['id']}'><button>Comprar com Pix</button></a></p></div>" for l in livros)
+                + (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>{t('amostra')}</a></p>" if getv(l,'amostra_url') else
+                   (f"<p><a href='/previa/{l['id']}' target=_blank>{t('amostra')}</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else ""))
+                + f"<p><a href='/comprar/{l['id']}'><button>{t('comprar_pix')}</button></a></p></div>" for l in livros)
             return self.send_html(pagina("Catálogo",
-                f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
+                f"<h1>{t('catalogo')}</h1><div class=grid>{cards or f'<p>{t("nenhum_livro")}</p>'}</div>", a))
         if p == "/painel":
             if not a: return self.redir("/entrar")
             c = db()
@@ -399,13 +526,13 @@ class H(BaseHTTPRequestHandler):
             elif qs.get("saque",[""])[0]=="erro":
                 aviso=f"<p class=erro>Não deu para pedir o saque. Valor mínimo R$ {SAQUE_MIN:.2f} e no máximo o saldo disponível.</p>"
             if disponivel >= SAQUE_MIN and (a["pix"] or "").strip():
-                form_saque=(f"<form method=post action=/saque>Valor do saque (R$)<input name=valor type=number "
+                form_saque=(f"<form method=post action=/saque>{t('valor_saque')}<input name=valor type=number "
                             f"step=0.01 min={SAQUE_MIN:.2f} max={disponivel:.2f} value={disponivel:.2f} required>"
-                            "<button>Pedir saque Pix</button></form>")
+                            f"<button>{t('pedir_saque')}</button></form>")
             elif not (a["pix"] or "").strip():
-                form_saque="<p>Cadastre uma chave Pix para poder sacar.</p>"
+                form_saque=f"<p>{t('cadastre_pix')}</p>"
             else:
-                form_saque=f"<p>Saque a partir de R$ {SAQUE_MIN:.2f} de saldo disponível.</p>"
+                form_saque=f"<p>{t('saque_a_partir', v=SAQUE_MIN)}</p>"
             hist = "".join(f"<div class=card>Saque <b>R$ {float(sq['valor']):.2f}</b> — {html.escape(sq['status'])}"
                            f" — pedido em {html.escape(str(sq['criado'] or ''))}"
                            + (f" — pago em {html.escape(str(sq['pago_em']))}" if getv(sq,'pago_em') else "")
@@ -413,31 +540,31 @@ class H(BaseHTTPRequestHandler):
             linhas = "".join(f"<div class=card><b>{html.escape(l['titulo'])}</b> — R$ {l['preco']:.2f} "
                 f"(você ganha R$ {float(getv(l,'ganho_venda') or GANHO):.2f}/venda) — status: {l['status']}</div>" for l in livros)
             return self.send_html(pagina("Meu painel",
-                f"<h1>Olá, {html.escape(a['nome'])}</h1>{aviso}"
-                f"<div class=card>Ganhos acumulados: <b>R$ {ganho:.2f}</b><br>"
-                f"Em saques (pendentes/pagos): <b>R$ {reservado:.2f}</b><br>"
-                f"Saldo disponível para saque: <b>R$ {disponivel:.2f}</b><br>"
-                f"Chave Pix cadastrada: <b>{html.escape(mascara_pix(a['pix']))}</b>"
+                f"<h1>{t('ola')}, {html.escape(a['nome'])}</h1>{aviso}"
+                f"<div class=card>{t('ganhos')}: <b>R$ {ganho:.2f}</b><br>"
+                f"{t('em_saques')}: <b>R$ {reservado:.2f}</b><br>"
+                f"{t('saldo_disp')}: <b>R$ {disponivel:.2f}</b><br>"
+                f"{t('pix_cadastrada')}: <b>{html.escape(mascara_pix(a['pix']))}</b>"
                 f"{form_saque}</div>"
-                "<p><a href=/publicar><button>Publicar novo livro</button></a></p>"
-                f"<h2>Histórico de saques</h2>{hist or '<p>Nenhum saque ainda.</p>'}"
-                f"<h2>Meus livros</h2>{linhas or '<p>Nenhum livro ainda.</p>'}", a))
+                f"<p><a href=/publicar><button>{t('publicar_novo')}</button></a></p>"
+                f"<h2>{t('hist_saques')}</h2>{hist or f'<p>{t("nenhum_saque")}</p>'}"
+                f"<h2>{t('meus_livros')}</h2>{linhas or f'<p>{t("nenhum_livro")}</p>'}", a))
         if p == "/publicar":
             if not a: return self.redir("/entrar")
             return self.send_html(pagina("Publicar livro",
-                "<h1>Publicar livro</h1><form method=post enctype=multipart/form-data class=card>"
-                "Título<input name=titulo required>Gênero<select name=genero required>"
+                f"<h1>{t('publicar_livro')}</h1><form method=post enctype=multipart/form-data class=card>"
+                f"{t('titulo')}<input name=titulo required>{t('genero')}<select name=genero required>"
                 + "".join(f"<option>{html.escape(g)}</option>" for g in GENEROS) + "</select>"
-                "Faixa etária<input name=faixa placeholder='ex.: 3 a 6 anos'>"
-                "Sinopse<textarea name=sinopse rows=4></textarea>"
-                f"Preço (mínimo R$ {PRECO_MIN:.2f})<input name=preco type=number step=0.01 min={PRECO_MIN} value=9.90 required>"
-                f"<p>Você ganha <b>R$ {GANHO:.2f} por venda</b>.</p>"
-                "<p>A amostra grátis das <b>primeiras 5 páginas</b> é gerada automaticamente do PDF. O PDF completo fica privado.</p>"
-                "Capa (JPG/PNG)<input name=capa type=file accept='image/*' required>"
-                "PDF do livro<input name=pdf type=file accept='application/pdf' required>"
+                f"{t('faixa')}<input name=faixa placeholder='{t('faixa_ex')}'>"
+                f"{t('sinopse')}<textarea name=sinopse rows=4></textarea>"
+                f"{t('preco_min', v=PRECO_MIN)}<input name=preco type=number step=0.01 min={PRECO_MIN} value=9.90 required>"
+                f"<p>{t('ganha_venda_curto', v=GANHO)}</p>"
+                f"<p>{t('amostra_auto')}</p>"
+                f"{t('capa')}<input name=capa type=file accept='image/*' required>"
+                f"{t('pdf_livro')}<input name=pdf type=file accept='application/pdf' required>"
                 "<label><input type=checkbox name=direitos required style='width:auto'> "
-                "Declaro que a obra é minha e tenho os direitos.</label><br><br>"
-                "<button>Enviar para publicação</button></form>", a))
+                f"{t('direitos')}</label><br><br>"
+                f"<button>{t('enviar_pub')}</button></form>", a))
         if p.startswith("/previa/"):
             c=db(); l=c.execute("SELECT previa,previa_bytes FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
             if l and getv(l,"previa_bytes"):
@@ -564,12 +691,12 @@ class H(BaseHTTPRequestHandler):
             total=sum(float(l["preco"]) for l in livros)
             linhas="".join(f"<p>{html.escape(l['titulo'])} — <b>R$ {l['preco']:.2f}</b></p>" for l in livros)
             return self.send_html(pagina("Comprar",
-                f"<h1>Finalizar compra</h1><div class=card>{linhas}<p>Total: <b>R$ {total:.2f}</b></p>"
-                "<p>Pagamento por Pix. Depois de pagar, você baixa os ebooks aqui mesmo.</p>"
-                f"<form method=post action='/carrinho?ids={','.join(str(x) for x in sids)}'>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
-                "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
-                "<button>Gerar Pix</button></form>"
-                f"<p>Prefere ajuda? <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>Comprar pelo WhatsApp</a></p></div>", a))
+                f"<h1>{t('finalizar')}</h1><div class=card>{linhas}<p>{t('total')}: <b>R$ {total:.2f}</b></p>"
+                f"<p>{t('pix_baixa_varios')}</p>"
+                f"<form method=post action='/carrinho?ids={','.join(str(x) for x in sids)}'>{t('seu_nome')}<input name=nome required>{t('seu_email')}<input name=email type=email required>"
+                f"{t('seu_cpf')}<input name=cpf inputmode=numeric required>"
+                f"<button>{t('gerar_pix')}</button></form>"
+                f"<p>{t('prefere_ajuda')} <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>{t('comprar_whats')}</a></p></div>", a))
         if p.startswith("/comprar/") or p.startswith("/loja/"):
             c=db()
             if p.startswith("/loja/"):
@@ -579,17 +706,17 @@ class H(BaseHTTPRequestHandler):
                 l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone()
             c.close()
             if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>",a),404)
-            amostra = (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>Ver amostra grátis (5 páginas)</a></p>"
+            amostra = (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>{t('amostra')}</a></p>"
                        if getv(l,'amostra_url') else "")
             return self.send_html(pagina("Comprar",
                 f"<h1>{html.escape(l['titulo'])}</h1><div class=card>"
                 f"<p><img src='/capa/{l['id']}' alt='' style='width:180px;max-width:100%;border-radius:10px'></p>"
                 f"<b>R$ {l['preco']:.2f}</b>{amostra}"
-                "<p>Pagamento por Pix. Depois de pagar, você baixa o ebook aqui mesmo.</p>"
-                "<form method=post>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
-                "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
-                "<button>Gerar Pix</button></form>"
-                f"<p>Prefere ajuda? <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>Comprar pelo WhatsApp</a></p></div>", a))
+                f"<p>{t('pix_baixa_um')}</p>"
+                f"<form method=post>{t('seu_nome')}<input name=nome required>{t('seu_email')}<input name=email type=email required>"
+                f"{t('seu_cpf')}<input name=cpf inputmode=numeric required>"
+                f"<button>{t('gerar_pix')}</button></form>"
+                f"<p>{t('prefere_ajuda')} <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>{t('comprar_whats')}</a></p></div>", a))
         if p.startswith("/pedido/"):
             token=p.split("/")[-1]
             c=db(); v=c.execute("SELECT * FROM vendas WHERE token=?",(token,)).fetchone()
@@ -610,13 +737,13 @@ class H(BaseHTTPRequestHandler):
                     except Exception: ids=[]
                 if not ids and v["livro_id"]: ids=[v["livro_id"]]
                 c=db(); entregas=expandir_entrega(c, ids); c.close()
-                botoes="".join(f"<p><a href='/baixar/{token}/{l['id']}'><button>Baixar: {html.escape(l['titulo'])}</button></a></p>" for l in entregas)
+                botoes="".join(f"<p><a href='/baixar/{token}/{l['id']}'><button>{t('baixar')}: {html.escape(l['titulo'])}</button></a></p>" for l in entregas)
                 return self.send_html(pagina("Pagamento confirmado",
-                    f"<h1>Pagamento confirmado!</h1>{botoes or '<p>Seu ebook está sendo preparado. Fale com a loja pelo WhatsApp.</p>'}"
-                    "<p>Guarde este link para baixar de novo.</p>",a))
+                    f"<h1>{t('pag_confirmado')}</h1>{botoes or '<p>Seu ebook está sendo preparado. Fale com a loja pelo WhatsApp.</p>'}"
+                    f"<p>{t('guarde_link')}</p>",a))
             return self.send_html(pagina("Aguardando pagamento",
-                "<h1>Aguardando pagamento</h1><p>Pague o Pix e recarregue esta página. O ebook só libera depois da confirmação.</p>"
-                f"<p><a href='/pedido/{token}'><button>Já paguei, conferir</button></a></p>",a))
+                f"<h1>{t('aguardando')}</h1><p>{t('aguardando_texto')}</p>"
+                f"<p><a href='/pedido/{token}'><button>{t('ja_paguei')}</button></a></p>",a))
         if p.startswith("/baixar/"):
             partes=p.split("/")[2:]
             token=partes[0] if partes else ""
@@ -669,6 +796,7 @@ class H(BaseHTTPRequestHandler):
         return self.send_html(pagina("404", "<h1>Página não encontrada</h1>", a), 404)
 
     def do_POST(self):
+        definir_lang(self)
         p = urllib.parse.urlparse(self.path).path
         campos, arquivos = self.form()
         if p == "/webhook/mercadopago":
