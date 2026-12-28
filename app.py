@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Estante Plataforma do Autor — MVP funcional, só biblioteca padrão do Python.
+Cadastro/login, painel, upload capa+PDF, preço/ganho, catálogo público.
+Banco: SQLite (estante.db).
+Local:  python3 app.py            -> http://localhost:8765
+Render: start command `python app.py`; a porta vem da variável PORT.
+Dados:  DATA_DIR (opcional) aponta banco+uploads para um disco persistente.
+"""
+import sqlite3, hashlib, secrets, os, html, urllib.parse, re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+# No Render, defina DATA_DIR=/var/data (disco persistente) para banco e
+# uploads sobreviverem a deploys/reinícios. Sem DATA_DIR, usa a pasta do app
+# (local) — no plano free do Render esse disco é efêmero e zera no restart.
+DATA = os.environ.get("DATA_DIR") or BASE
+DB = os.path.join(DATA, "estante.db")
+UP = os.path.join(DATA, "uploads")
+GANHO = 6.00
+PRECO_MIN = 9.90
+
+def db():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
+
+def init():
+    os.makedirs(DATA, exist_ok=True)
+    os.makedirs(os.path.join(UP, "capas"), exist_ok=True)
+    os.makedirs(os.path.join(UP, "pdfs"), exist_ok=True)
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS autores(id INTEGER PRIMARY KEY, nome TEXT, email TEXT UNIQUE,
+      senha TEXT, pix TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS sessoes(token TEXT PRIMARY KEY, autor_id INTEGER);
+    CREATE TABLE IF NOT EXISTS livros(id INTEGER PRIMARY KEY, autor_id INTEGER, titulo TEXT,
+      genero TEXT, faixa TEXT, sinopse TEXT, preco REAL, capa TEXT, pdf TEXT,
+      status TEXT DEFAULT 'em_analise', criado TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS vendas(id INTEGER PRIMARY KEY, livro_id INTEGER, valor REAL,
+      ganho REAL, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+    """); c.commit(); c.close()
+
+def hash_senha(s, salt=None):
+    salt = salt or secrets.token_hex(8)
+    return salt + "$" + hashlib.sha256((salt + s).encode()).hexdigest()
+
+def confere(s, guardada):
+    salt = guardada.split("$")[0]
+    return secrets.compare_digest(hash_senha(s, salt), guardada)
+
+CSS = """body{font-family:system-ui,sans-serif;background:#eef2f0;color:#14213d;margin:0}
+header{background:#14213d;color:#fff;padding:14px 20px;display:flex;gap:16px;align-items:center}
+header a{color:#f2a900;text-decoration:none;font-weight:700}
+main{max-width:900px;margin:24px auto;padding:0 16px}
+.card{background:#fff;border-radius:14px;padding:18px;margin:14px 0;box-shadow:0 2px 10px #0001}
+input,select,textarea{width:100%;padding:10px;margin:6px 0 12px;border:1px solid #ccc;border-radius:8px}
+button{background:#f2a900;border:0;padding:12px 20px;border-radius:10px;font-weight:800;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px}
+.grid img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:10px;background:#ddd}
+.erro{color:#b4453a;font-weight:700}.ok{color:#0f766e;font-weight:700}"""
+
+def pagina(titulo, corpo, autor=None):
+    nav = '<a href="/">Estante</a> <a href="/catalogo">Catálogo</a>'
+    nav += ' <a href="/painel">Meu painel</a> <a href="/sair">Sair</a>' if autor else \
+           ' <a href="/entrar">Entrar</a> <a href="/cadastrar">Criar conta</a>'
+    return f"<!DOCTYPE html><html lang=pt-BR><head><meta charset=utf-8>" \
+           f"<meta name=viewport content='width=device-width,initial-scale=1'>" \
+           f"<title>{html.escape(titulo)} — Estante</title><style>{CSS}</style></head>" \
+           f"<body><header>{nav}</header><main>{corpo}</main></body></html>".encode()
+
+def parse_multipart(body, ctype):
+    boundary = ctype.split("boundary=")[-1].strip().encode()
+    campos, arquivos = {}, {}
+    for parte in body.split(b"--" + boundary):
+        if b"\r\n\r\n" not in parte: continue
+        cab, dados = parte.split(b"\r\n\r\n", 1)
+        dados = dados.rstrip(b"\r\n-")
+        m = re.search(rb'name="([^"]+)"', cab)
+        if not m: continue
+        nome = m.group(1).decode()
+        f = re.search(rb'filename="([^"]*)"', cab)
+        if f and f.group(1):
+            arquivos[nome] = (f.group(1).decode(), dados)
+        else:
+            campos[nome] = dados.decode(errors="ignore")
+    return campos, arquivos
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def autor(self):
+        ck = SimpleCookie(self.headers.get("Cookie", ""))
+        if "sessao" not in ck: return None
+        c = db(); r = c.execute("SELECT a.* FROM sessoes s JOIN autores a ON a.id=s.autor_id "
+                                 "WHERE s.token=?", (ck["sessao"].value,)).fetchone(); c.close()
+        return r
+    def send_html(self, b, code=200, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for k, v in (extra or []): self.send_header(k, v)
+        self.end_headers(); self.wfile.write(b)
+    def redir(self, url, extra=None):
+        self.send_html(b"", 302, [("Location", url)] + (extra or []))
+    def form(self):
+        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        ct = self.headers.get("Content-Type", "")
+        if "multipart" in ct: return parse_multipart(body, ct)
+        return dict(urllib.parse.parse_qsl(body.decode())), {}
+
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/healthz":  # health check do Render
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.end_headers(); return self.wfile.write(b"ok")
+        a = self.autor()
+        if p == "/":
+            return self.send_html(pagina("Publique seu livro",
+                "<h1>Publique seu livro na Estante</h1><div class=card>"
+                "<p>Crie sua conta, envie capa e PDF, escolha o preço e seu livro entra no catálogo.</p>"
+                f"<p>Você ganha <b>R$ {GANHO:.2f} por venda</b>, pago por Pix. Sem taxa, sem exclusividade.</p>"
+                "<p><a href=/cadastrar><button>Criar conta grátis</button></a></p></div>", a))
+        if p == "/cadastrar":
+            return self.send_html(pagina("Criar conta",
+                "<h1>Criar conta de autor</h1><form method=post class=card>"
+                "Nome<input name=nome required>E-mail<input name=email type=email required>"
+                "Senha<input name=senha type=password required minlength=6>"
+                "Chave Pix (para receber)<input name=pix required>"
+                "<button>Criar conta</button></form>", a))
+        if p == "/entrar":
+            return self.send_html(pagina("Entrar",
+                "<h1>Entrar</h1><form method=post class=card>"
+                "E-mail<input name=email type=email required>"
+                "Senha<input name=senha type=password required>"
+                "<button>Entrar</button></form>", a))
+        if p == "/sair":
+            return self.redir("/", [("Set-Cookie", "sessao=; Max-Age=0; Path=/")])
+        if p == "/catalogo":
+            c = db(); livros = c.execute("SELECT l.*,a.nome autor FROM livros l JOIN autores a "
+                "ON a.id=l.autor_id WHERE l.status='publicado' ORDER BY l.id DESC").fetchall(); c.close()
+            cards = "".join(f"<div class=card><img src='/uploads/capas/{html.escape(l['capa'])}'>"
+                f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
+                f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b></div>" for l in livros)
+            return self.send_html(pagina("Catálogo",
+                f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
+        if p == "/painel":
+            if not a: return self.redir("/entrar")
+            c = db()
+            livros = c.execute("SELECT * FROM livros WHERE autor_id=? ORDER BY id DESC", (a["id"],)).fetchall()
+            ganho = c.execute("SELECT COALESCE(SUM(v.ganho),0) g FROM vendas v JOIN livros l "
+                              "ON l.id=v.livro_id WHERE l.autor_id=?", (a["id"],)).fetchone()["g"]
+            c.close()
+            linhas = "".join(f"<div class=card><b>{html.escape(l['titulo'])}</b> — R$ {l['preco']:.2f} "
+                f"(você ganha R$ {GANHO:.2f}/venda) — status: {l['status']}</div>" for l in livros)
+            return self.send_html(pagina("Meu painel",
+                f"<h1>Olá, {html.escape(a['nome'])}</h1>"
+                f"<div class=card>Ganhos acumulados: <b>R$ {ganho:.2f}</b></div>"
+                "<p><a href=/publicar><button>Publicar novo livro</button></a></p>"
+                f"<h2>Meus livros</h2>{linhas or '<p>Nenhum livro ainda.</p>'}", a))
+        if p == "/publicar":
+            if not a: return self.redir("/entrar")
+            return self.send_html(pagina("Publicar livro",
+                "<h1>Publicar livro</h1><form method=post enctype=multipart/form-data class=card>"
+                "Título<input name=titulo required>Gênero<input name=genero>"
+                "Faixa etária<input name=faixa placeholder='ex.: 3 a 6 anos'>"
+                "Sinopse<textarea name=sinopse rows=4></textarea>"
+                f"Preço (mínimo R$ {PRECO_MIN:.2f})<input name=preco type=number step=0.01 min={PRECO_MIN} value=9.90 required>"
+                f"<p>Você ganha <b>R$ {GANHO:.2f} por venda</b>.</p>"
+                "Capa (JPG/PNG)<input name=capa type=file accept='image/*' required>"
+                "PDF do livro<input name=pdf type=file accept='application/pdf' required>"
+                "<label><input type=checkbox name=direitos required style='width:auto'> "
+                "Declaro que a obra é minha e tenho os direitos.</label><br><br>"
+                "<button>Enviar para publicação</button></form>", a))
+        if p.startswith("/uploads/capas/"):
+            fn = os.path.basename(p); fp = os.path.join(UP, "capas", fn)
+            if os.path.exists(fp):
+                data = open(fp, "rb").read()
+                self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+                self.end_headers(); return self.wfile.write(data)
+        return self.send_html(pagina("404", "<h1>Página não encontrada</h1>", a), 404)
+
+    def do_POST(self):
+        p = urllib.parse.urlparse(self.path).path
+        campos, arquivos = self.form()
+        if p == "/cadastrar":
+            c = db()
+            try:
+                cur = c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?)",
+                    (campos["nome"], campos["email"].lower(), hash_senha(campos["senha"]), campos["pix"]))
+                c.commit(); aid = cur.lastrowid
+            except sqlite3.IntegrityError:
+                return self.send_html(pagina("Erro", "<p class=erro>E-mail já cadastrado.</p>"))
+            finally: c.close()
+            return self._sessao(aid)
+        if p == "/entrar":
+            c = db(); a = c.execute("SELECT * FROM autores WHERE email=?",
+                                    (campos["email"].lower(),)).fetchone(); c.close()
+            if a and confere(campos["senha"], a["senha"]): return self._sessao(a["id"])
+            return self.send_html(pagina("Entrar", "<p class=erro>E-mail ou senha incorretos.</p>"))
+        if p == "/publicar":
+            a = self.autor()
+            if not a: return self.redir("/entrar")
+            preco = float(campos.get("preco", 0))
+            if preco < PRECO_MIN:
+                return self.send_html(pagina("Erro", f"<p class=erro>Preço mínimo R$ {PRECO_MIN:.2f}.</p>", a))
+            capa_nome = secrets.token_hex(8) + ".jpg"
+            pdf_nome = secrets.token_hex(8) + ".pdf"
+            open(os.path.join(UP, "capas", capa_nome), "wb").write(arquivos["capa"][1])
+            open(os.path.join(UP, "pdfs", pdf_nome), "wb").write(arquivos["pdf"][1])
+            c = db()
+            c.execute("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,status) "
+                      "VALUES(?,?,?,?,?,?,?,?,'publicado')",
+                      (a["id"], campos["titulo"], campos.get("genero"), campos.get("faixa"),
+                       campos.get("sinopse"), preco, capa_nome, pdf_nome))
+            c.commit(); c.close()
+            return self.redir("/catalogo")
+        return self.send_html(pagina("404", "<h1>Não encontrado</h1>"), 404)
+
+    def _sessao(self, aid):
+        token = secrets.token_urlsafe(32)
+        c = db(); c.execute("INSERT INTO sessoes VALUES(?,?)", (token, aid)); c.commit(); c.close()
+        return self.redir("/painel", [("Set-Cookie", f"sessao={token}; Path=/; HttpOnly")])
+
+if __name__ == "__main__":
+    init()
+    # Render injeta PORT; local cai para 8765. Bind 0.0.0.0 é obrigatório lá.
+    port = int(os.environ.get("PORT", "8765"))
+    print(f"Estante Plataforma do Autor em http://0.0.0.0:{port} (dados em {DATA})", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

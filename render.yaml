@@ -1,0 +1,23 @@
+# Blueprint do Render — Estante Plataforma do Autor
+# Uso: no Render, New > Blueprint, apontar para o repositório que contém
+# esta pasta (Root Directory = loja-estante/plataforma-autor se o repo for
+# o workspace inteiro; vazio se o repo for só esta pasta).
+# Plano free, sem cartão. Nada aqui cobra.
+services:
+  - type: web
+    name: estante-autor
+    runtime: python
+    plan: free
+    # rootDir: loja-estante/plataforma-autor   # descomente se o repo for maior que esta pasta
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      # DATA_DIR: descomente SÓ se anexar um Persistent Disk (plano pago).
+      # No free, o disco é efêmero: banco SQLite e uploads zeram a cada
+      # deploy/restart. Para produção de verdade, migrar banco+uploads
+      # para Supabase/Postgres antes de abrir ao público.
+      # - key: DATA_DIR
+      #   value: /var/data
