@@ -264,7 +264,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(pagina("Comprar",
                 f"<h1>{html.escape(l['titulo'])}</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
                 "<p>Pagamento por Pix. Depois de pagar, você baixa o ebook aqui mesmo.</p>"
-                "<form method=post>Seu e-mail<input name=email type=email required>"
+                "<form method=post>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
+                "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
                 "<button>Gerar Pix</button></form></div>", a))
         if p.startswith("/baixar/"):
             token=p.split("/")[-1]
@@ -325,11 +326,18 @@ class H(BaseHTTPRequestHandler):
                 pag=mp_api("POST","/v1/payments",{
                     "transaction_amount": round(float(l["preco"]),2),
                     "description": l["titulo"], "payment_method_id": "pix",
-                    "payer": {"email": campos.get("email","")},
+                    "payer": {"email": campos.get("email",""),
+                              "first_name": (campos.get("nome","").split() or ["Cliente"])[0],
+                              "identification": {"type": "CPF",
+                                  "number": "".join(ch for ch in campos.get("cpf","") if ch.isdigit())}},
                     "external_reference": token,
                     "notification_url": "https://estante-autor.onrender.com/webhook/mercadopago"})
-            except Exception:
-                return self.send_html(pagina("Erro","<p class=erro>Não consegui gerar o Pix agora. Tente de novo.</p>"))
+            except Exception as e:
+                detalhe = ""
+                try: detalhe = e.read().decode()[:500]
+                except Exception: detalhe = str(e)
+                print("ERRO MERCADO PAGO:", detalhe, flush=True)
+                return self.send_html(pagina("Erro","<p class=erro>Não consegui gerar o Pix agora. Confira nome, e-mail e CPF e tente de novo.</p>"))
             pid=str(pag.get("id",""))
             c=db(); c.execute("INSERT INTO vendas(livro_id,valor,ganho,email,status,pagamento_id,token) VALUES(?,?,?,?,?,?,?)",
                 (l["id"], float(l["preco"]), GANHO, campos.get("email",""), "pendente", pid, token)); c.commit(); c.close()
