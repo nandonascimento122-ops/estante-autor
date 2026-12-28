@@ -120,10 +120,23 @@ button{background:#f2a900;border:0;padding:12px 20px;border-radius:10px;font-wei
 .grid img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:10px;background:#ddd}
 .erro{color:#b4453a;font-weight:700}.ok{color:#0f766e;font-weight:700}"""
 
+def admin_emails():
+    return {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
+
+def is_admin(autor):
+    return bool(autor) and (getv(autor, "email") or "").strip().lower() in admin_emails()
+
+def brl(v):
+    return "R$ " + f"{float(v or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
 def pagina(titulo, corpo, autor=None):
     nav = '<a href="https://converterfoto.com.br/">← Voltar para a loja</a> <a href="/">Estante Autor</a> <a href="/catalogo">Catálogo</a>'
-    nav += ' <a href="/painel">Meu painel</a> <a href="/sair">Sair</a>' if autor else \
-           ' <a href="/entrar">Entrar</a> <a href="/cadastrar">Criar conta</a>'
+    if autor:
+        nav += ' <a href="/painel">Meu painel</a>'
+        if is_admin(autor): nav += ' <a href="/admin-painel">Admin</a>'
+        nav += ' <a href="/sair">Sair</a>'
+    else:
+        nav += ' <a href="/entrar">Entrar</a> <a href="/cadastrar">Criar conta</a>'
     return f"<!DOCTYPE html><html lang=pt-BR><head><meta charset=utf-8>" \
            f"<meta name=viewport content='width=device-width,initial-scale=1'>" \
            f"<title>{html.escape(titulo)} — Estante</title><style>{CSS}</style></head>" \
@@ -224,6 +237,10 @@ class H(BaseHTTPRequestHandler):
         c = db(); r = c.execute("SELECT a.* FROM sessoes s JOIN autores a ON a.id=s.autor_id "
                                  "WHERE s.token=?", (ck["sessao"].value,)).fetchone(); c.close()
         return r
+    def csrf(self):
+        ck = SimpleCookie(self.headers.get("Cookie", ""))
+        token = ck["sessao"].value if "sessao" in ck else ""
+        return hashlib.sha256(("csrf:" + token).encode()).hexdigest()[:32]
     def send_html(self, b, code=200, extra=None):
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -354,6 +371,80 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
                     self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
+        if p == "/admin-painel":
+            if not is_admin(a):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
+            c = db()
+            autores = c.execute("SELECT * FROM autores ORDER BY id").fetchall()
+            livros = c.execute("SELECT l.id,l.titulo,l.preco,l.status,l.store_id,l.criado,a.nome autor "
+                               "FROM livros l JOIN autores a ON a.id=l.autor_id ORDER BY l.id DESC LIMIT 50").fetchall()
+            n_livros = c.execute("SELECT COUNT(*) n FROM livros").fetchone()["n"]
+            vendas = {}
+            for st in ("pago", "pendente"):
+                vendas[st] = c.execute(
+                    "SELECT v.id,v.valor,v.ganho,v.email,v.status,v.pagamento_id,v.criado,l.titulo "
+                    "FROM vendas v LEFT JOIN livros l ON l.id=v.livro_id WHERE v.status=? "
+                    "ORDER BY v.id DESC LIMIT 50", (st,)).fetchall()
+            totais = {r["status"]: r for r in c.execute(
+                "SELECT status,COUNT(*) n,COALESCE(SUM(valor),0) total FROM vendas "
+                "WHERE status IN ('pago','pendente') GROUP BY status").fetchall()}
+            saques_pend = c.execute(
+                "SELECT s.*,a.nome autor,a.email FROM saques s JOIN autores a ON a.id=s.autor_id "
+                "WHERE s.status='pendente' ORDER BY s.id").fetchall()
+            saldos = {au["id"]: saldo_autor(c, au["id"]) for au in autores}
+            n_livros_autor = {r["autor_id"]: r["n"] for r in c.execute(
+                "SELECT autor_id,COUNT(*) n FROM livros GROUP BY autor_id").fetchall()}
+            c.close()
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            aviso = ""
+            if qs.get("saque", [""])[0] == "ok":
+                aviso = "<p class=ok>Saque atualizado.</p>"
+            elif qs.get("saque", [""])[0] == "erro":
+                aviso = "<p class=erro>Não deu para atualizar esse saque (talvez já finalizado).</p>"
+            def tot(st, campo):
+                r = totais.get(st)
+                return (r[campo] if r else 0)
+            resumo = (f"<div class=card>Autores: <b>{len(autores)}</b> · Livros: <b>{n_livros}</b><br>"
+                      f"Vendas pagas: <b>{tot('pago','n')}</b> ({brl(tot('pago','total'))}) · "
+                      f"Vendas pendentes: <b>{tot('pendente','n')}</b> ({brl(tot('pendente','total'))})<br>"
+                      f"Saques pendentes: <b>{len(saques_pend)}</b> "
+                      f"({brl(sum(float(s['valor']) for s in saques_pend))})</div>")
+            linhas_autores = "".join(
+                f"<div class=card><b>{html.escape(au['nome'] or '')}</b> — {html.escape(au['email'] or '')}<br>"
+                f"Livros: {n_livros_autor.get(au['id'], 0)} · Ganhos: {brl(saldos[au['id']][0])} · "
+                f"Em saques: {brl(saldos[au['id']][1])} · "
+                f"<b>Saldo disponível: {brl(saldos[au['id']][2])}</b><br>"
+                f"Pix: {html.escape(mascara_pix(au['pix']))}</div>" for au in autores)
+            def linhas_vendas(st):
+                return "".join(
+                    f"<div class=card>#{v['id']} <b>{html.escape(v['titulo'] or '(livro removido)')}</b> — "
+                    f"{brl(v['valor'])} (ganho autor {brl(v['ganho'])})<br>"
+                    f"Comprador: {html.escape(v['email'] or '')} · {html.escape(str(v['criado'] or ''))}"
+                    + (f" · pagamento {html.escape(str(v['pagamento_id']))}" if v["pagamento_id"] else "")
+                    + "</div>" for v in vendas[st])
+            linhas_livros = "".join(
+                f"<div class=card><b>{html.escape(l['titulo'] or '')}</b> — {html.escape(l['autor'] or '')} · "
+                f"{brl(l['preco'])} · status: {html.escape(l['status'] or '')}"
+                + (f" · loja id {l['store_id']}" if getv(l, "store_id") else "") + "</div>" for l in livros)
+            csrf = self.csrf()
+            linhas_saques = "".join(
+                f"<div class=card><b>{brl(s['valor'])}</b> para {html.escape(s['autor'] or '')} "
+                f"({html.escape(s['email'] or '')})<br>Pix: <b>{html.escape(s['pix'] or '')}</b> · "
+                f"pedido em {html.escape(str(s['criado'] or ''))}"
+                f"<form method=post action=/admin-painel/saque/{s['id']}/pago style='display:inline' "
+                f"onsubmit=\"return confirm('Marcar saque como pago? Pague o Pix antes.')\">"
+                f"<input type=hidden name=csrf value={csrf}><button>Marcar pago</button></form> "
+                f"<form method=post action=/admin-painel/saque/{s['id']}/recusado style='display:inline' "
+                f"onsubmit=\"return confirm('Recusar este saque? O saldo volta para o autor.')\">"
+                f"<input type=hidden name=csrf value={csrf}><button>Recusar</button></form></div>"
+                for s in saques_pend)
+            return self.send_html(pagina("Admin",
+                f"<h1>Painel admin</h1>{aviso}{resumo}"
+                f"<h2>Saques pendentes</h2>{linhas_saques or '<p>Nenhum saque pendente.</p>'}"
+                f"<h2>Autores e saldos</h2>{linhas_autores or '<p>Nenhum autor.</p>'}"
+                f"<h2>Vendas pagas</h2>{linhas_vendas('pago') or '<p>Nenhuma venda paga.</p>'}"
+                f"<h2>Vendas pendentes</h2>{linhas_vendas('pendente') or '<p>Nenhuma venda pendente.</p>'}"
+                f"<h2>Livros (últimos 50 de {n_livros})</h2>{linhas_livros or '<p>Nenhum livro.</p>'}", a))
         if p == "/admin/saques":
             if not admin_ok(self.headers):
                 return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
@@ -524,6 +615,26 @@ class H(BaseHTTPRequestHandler):
                 return self.redir("/painel?saque=erro")
             c.close()
             return self.redir("/painel?saque=ok")
+        if p.startswith("/admin-painel/saque/"):
+            a = self.autor()
+            if not is_admin(a):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
+            if not secrets.compare_digest(campos.get("csrf", ""), self.csrf()):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
+            partes = [x for x in p.split("/") if x]
+            sid = partes[2] if len(partes) >= 3 else ""
+            acao = partes[3].lower() if len(partes) >= 4 else ""
+            if not sid.isdigit() or acao not in ("pago", "recusado"):
+                return self.redir("/admin-painel?saque=erro")
+            c = db()
+            if acao == "pago":
+                cur = c.execute("UPDATE saques SET status='pago', pago_em=CURRENT_TIMESTAMP "
+                                "WHERE id=? AND status='pendente'", (int(sid),))
+            else:
+                cur = c.execute("UPDATE saques SET status='recusado' "
+                                "WHERE id=? AND status='pendente'", (int(sid),))
+            c.commit(); mudou = cur.rowcount; c.close()
+            return self.redir("/admin-painel?saque=ok" if mudou else "/admin-painel?saque=erro")
         if p == "/admin/saques" or p.startswith("/admin/saques/"):
             if not admin_ok(self.headers):
                 return self.send_html(pagina("404","<h1>Não encontrado</h1>"),404)
