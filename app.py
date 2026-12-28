@@ -64,27 +64,34 @@ def init():
     CREATE TABLE IF NOT EXISTS sessoes(token TEXT PRIMARY KEY, autor_id INTEGER);
     CREATE TABLE IF NOT EXISTS livros(id {idpk}, autor_id INTEGER, titulo TEXT,
       genero TEXT, faixa TEXT, sinopse TEXT, preco REAL, capa TEXT, pdf TEXT, previa TEXT,
-      capa_bytes {bytet}, pdf_bytes {bytet}, previa_bytes {bytet},
+      capa_bytes {bytet}, pdf_bytes {bytet}, previa_bytes {bytet}, store_id INTEGER,
+      arquivo_tipo TEXT DEFAULT 'pdf', amostra_url TEXT, entrega_store_ids TEXT, ganho_venda REAL,
       status TEXT DEFAULT 'em_analise', criado TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS vendas(id {idpk}, livro_id INTEGER, valor REAL,
       ganho REAL, email TEXT, status TEXT DEFAULT 'pendente', pagamento_id TEXT,
-      token TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
+      token TEXT, itens TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP);
     """)
     if not PG:
         cols=[r[1] for r in c.execute("PRAGMA table_info(livros)")]
-        for col,typ in [("previa","TEXT"),("capa_bytes","BLOB"),("pdf_bytes","BLOB"),("previa_bytes","BLOB")]:
+        for col,typ in [("previa","TEXT"),("capa_bytes","BLOB"),("pdf_bytes","BLOB"),("previa_bytes","BLOB"),
+                        ("store_id","INTEGER"),("arquivo_tipo","TEXT"),("amostra_url","TEXT"),
+                        ("entrega_store_ids","TEXT"),("ganho_venda","REAL")]:
             if col not in cols: c.execute(f"ALTER TABLE livros ADD COLUMN {col} {typ}")
         acols=[r[1] for r in c.execute("PRAGMA table_info(autores)")]
         if "recuperacao" not in acols: c.execute("ALTER TABLE autores ADD COLUMN recuperacao TEXT")
         vcols=[r[1] for r in c.execute("PRAGMA table_info(vendas)")]
-        for col in ["email","status","pagamento_id","token"]:
+        for col in ["email","status","pagamento_id","token","itens"]:
             if col not in vcols: c.execute(f"ALTER TABLE vendas ADD COLUMN {col} TEXT")
     else:
-        for col in ["previa TEXT","capa_bytes BYTEA","pdf_bytes BYTEA","previa_bytes BYTEA"]:
+        for col in ["previa TEXT","capa_bytes BYTEA","pdf_bytes BYTEA","previa_bytes BYTEA",
+                    "store_id INTEGER","arquivo_tipo TEXT DEFAULT 'pdf'","amostra_url TEXT",
+                    "entrega_store_ids TEXT","ganho_venda REAL"]:
             c.execute(f"ALTER TABLE livros ADD COLUMN IF NOT EXISTS {col}")
-        for col in ["email TEXT","status TEXT DEFAULT 'pendente'","pagamento_id TEXT","token TEXT"]:
+        for col in ["email TEXT","status TEXT DEFAULT 'pendente'","pagamento_id TEXT","token TEXT","itens TEXT"]:
             c.execute(f"ALTER TABLE vendas ADD COLUMN IF NOT EXISTS {col}")
         c.execute("ALTER TABLE autores ADD COLUMN IF NOT EXISTS recuperacao TEXT")
+    try: c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_livros_store_id ON livros(store_id)")
+    except Exception: pass
     c.commit(); c.close()
 
 def hash_senha(s, salt=None):
@@ -121,7 +128,7 @@ def parse_multipart(body, ctype):
     for parte in body.split(b"--" + boundary):
         if b"\r\n\r\n" not in parte: continue
         cab, dados = parte.split(b"\r\n\r\n", 1)
-        dados = dados.rstrip(b"\r\n-")
+        if dados.endswith(b"\r\n"): dados = dados[:-2]  # nao usar rstrip: corrompe binario
         m = re.search(rb'name="([^"]+)"', cab)
         if not m: continue
         nome = m.group(1).decode()
@@ -155,6 +162,31 @@ def mp_api(method, path, body=None):
                  "X-Idempotency-Key": secrets.token_hex(16)})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())
+
+IMPORT_TOKEN = os.environ.get("IMPORT_TOKEN", "")
+WHATSAPP_LOJA = os.environ.get("WHATSAPP_LOJA", "5584994552915")
+
+def livro_por_store(c, store_id):
+    return c.execute("SELECT * FROM livros WHERE store_id=? AND status='publicado'", (store_id,)).fetchone()
+
+def expandir_entrega(c, livro_ids):
+    """Livros comprados -> livros p/ baixar (combo expande p/ membros, sem duplicar PDF)."""
+    out, vistos = [], set()
+    for lid in livro_ids:
+        l = c.execute("SELECT * FROM livros WHERE id=?", (lid,)).fetchone()
+        if not l: continue
+        membros = []
+        if getv(l, "entrega_store_ids"):
+            try: membros = json.loads(l["entrega_store_ids"])
+            except Exception: membros = []
+        if membros:
+            for sid in membros:
+                m = livro_por_store(c, sid)
+                if m and m["id"] not in vistos:
+                    vistos.add(m["id"]); out.append(m)
+        elif l["id"] not in vistos:
+            vistos.add(l["id"]); out.append(l)
+    return out
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -217,11 +249,12 @@ class H(BaseHTTPRequestHandler):
             return self.redir("/", [("Set-Cookie", "sessao=; Max-Age=0; Path=/")])
         if p == "/catalogo":
             c = db(); livros = c.execute("SELECT l.*,a.nome autor FROM livros l JOIN autores a "
-                "ON a.id=l.autor_id WHERE l.status='publicado' ORDER BY l.id DESC").fetchall(); c.close()
+                "ON a.id=l.autor_id WHERE l.status='publicado' AND l.store_id IS NULL ORDER BY l.id DESC").fetchall(); c.close()
             cards = "".join(f"<div class=card><img src='/capa/{l['id']}'>"
                 f"<h3>{html.escape(l['titulo'])}</h3><p>{html.escape(l['autor'])}</p>"
                 f"<p>{html.escape(l['sinopse'] or '')}</p><b>R$ {l['preco']:.2f}</b>"
-                + (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else "")
+                + (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if getv(l,'amostra_url') else
+                   (f"<p><a href='/previa/{l['id']}' target=_blank>Ver amostra grátis (5 páginas)</a></p>" if (l['previa'] or getv(l,'previa_bytes')) else ""))
                 + f"<p><a href='/comprar/{l['id']}'><button>Comprar com Pix</button></a></p></div>" for l in livros)
             return self.send_html(pagina("Catálogo",
                 f"<h1>Catálogo</h1><div class=grid>{cards or '<p>Nenhum livro ainda.</p>'}</div>", a))
@@ -271,15 +304,47 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Disposition","inline; filename=amostra-5-paginas.pdf")
                     self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("404","<h1>Amostra não encontrada</h1>",a),404)
-        if p.startswith("/comprar/"):
-            c=db(); l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone(); c.close()
-            if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>",a),404)
+        if p == "/admin/mapa-loja":
+            if not IMPORT_TOKEN or not secrets.compare_digest(self.headers.get("X-Import-Token",""), IMPORT_TOKEN):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>",a),404)
+            c=db(); rows=c.execute("SELECT store_id,id,preco,titulo FROM livros WHERE store_id IS NOT NULL ORDER BY store_id").fetchall(); c.close()
+            dados={str(r["store_id"]):{"sistema_id":r["id"],"preco":r["preco"],"titulo":r["titulo"]} for r in rows}
+            return self.send_html(json.dumps(dados,ensure_ascii=False).encode())
+        if p == "/carrinho":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            sids = [int(x) for x in (qs.get("ids", [""])[0]).split(",") if x.strip().isdigit()]
+            c=db(); livros=[livro_por_store(c, sid) for sid in sids]; c.close()
+            livros=[l for l in livros if l]
+            if not livros: return self.send_html(pagina("404","<h1>Nenhum livro no carrinho</h1>",a),404)
+            total=sum(float(l["preco"]) for l in livros)
+            linhas="".join(f"<p>{html.escape(l['titulo'])} — <b>R$ {l['preco']:.2f}</b></p>" for l in livros)
             return self.send_html(pagina("Comprar",
-                f"<h1>{html.escape(l['titulo'])}</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
+                f"<h1>Finalizar compra</h1><div class=card>{linhas}<p>Total: <b>R$ {total:.2f}</b></p>"
+                "<p>Pagamento por Pix. Depois de pagar, você baixa os ebooks aqui mesmo.</p>"
+                f"<form method=post action='/carrinho?ids={','.join(str(x) for x in sids)}'>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
+                "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
+                "<button>Gerar Pix</button></form>"
+                f"<p>Prefere ajuda? <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>Comprar pelo WhatsApp</a></p></div>", a))
+        if p.startswith("/comprar/") or p.startswith("/loja/"):
+            c=db()
+            if p.startswith("/loja/"):
+                sid=p.split("/")[-1]
+                l=livro_por_store(c, int(sid)) if sid.isdigit() else None
+            else:
+                l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone()
+            c.close()
+            if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>",a),404)
+            amostra = (f"<p><a href='{html.escape(getv(l,'amostra_url'))}' target=_blank>Ver amostra grátis (5 páginas)</a></p>"
+                       if getv(l,'amostra_url') else "")
+            return self.send_html(pagina("Comprar",
+                f"<h1>{html.escape(l['titulo'])}</h1><div class=card>"
+                f"<p><img src='/capa/{l['id']}' alt='' style='width:180px;max-width:100%;border-radius:10px'></p>"
+                f"<b>R$ {l['preco']:.2f}</b>{amostra}"
                 "<p>Pagamento por Pix. Depois de pagar, você baixa o ebook aqui mesmo.</p>"
                 "<form method=post>Seu nome<input name=nome required>Seu e-mail<input name=email type=email required>"
                 "Seu CPF (só números)<input name=cpf inputmode=numeric required>"
-                "<button>Gerar Pix</button></form></div>", a))
+                "<button>Gerar Pix</button></form>"
+                f"<p>Prefere ajuda? <a href='https://wa.me/{WHATSAPP_LOJA}' target=_blank>Comprar pelo WhatsApp</a></p></div>", a))
         if p.startswith("/pedido/"):
             token=p.split("/")[-1]
             c=db(); v=c.execute("SELECT * FROM vendas WHERE token=?",(token,)).fetchone()
@@ -294,19 +359,44 @@ class H(BaseHTTPRequestHandler):
             c.close()
             if not v: return self.send_html(pagina("Pedido","<h1>Pedido não encontrado</h1>",a),404)
             if v["status"]=="pago":
+                ids=[]
+                if getv(v,"itens"):
+                    try: ids=json.loads(v["itens"])
+                    except Exception: ids=[]
+                if not ids and v["livro_id"]: ids=[v["livro_id"]]
+                c=db(); entregas=expandir_entrega(c, ids); c.close()
+                botoes="".join(f"<p><a href='/baixar/{token}/{l['id']}'><button>Baixar: {html.escape(l['titulo'])}</button></a></p>" for l in entregas)
                 return self.send_html(pagina("Pagamento confirmado",
-                    f"<h1>Pagamento confirmado!</h1><p><a href='/baixar/{token}'><button>Baixar ebook</button></a></p>",a))
+                    f"<h1>Pagamento confirmado!</h1>{botoes or '<p>Seu ebook está sendo preparado. Fale com a loja pelo WhatsApp.</p>'}"
+                    "<p>Guarde este link para baixar de novo.</p>",a))
             return self.send_html(pagina("Aguardando pagamento",
                 "<h1>Aguardando pagamento</h1><p>Pague o Pix e recarregue esta página. O ebook só libera depois da confirmação.</p>"
                 f"<p><a href='/pedido/{token}'><button>Já paguei, conferir</button></a></p>",a))
         if p.startswith("/baixar/"):
-            token=p.split("/")[-1]
-            c=db(); v=c.execute("SELECT v.*,l.pdf_bytes,l.titulo FROM vendas v JOIN livros l ON l.id=v.livro_id WHERE v.token=? AND v.status='pago'",(token,)).fetchone(); c.close()
-            if v and getv(v,"pdf_bytes"):
-                data=blob(v["pdf_bytes"])
-                self.send_response(200); self.send_header("Content-Type","application/pdf")
+            partes=p.split("/")[2:]
+            token=partes[0] if partes else ""
+            c=db(); v=c.execute("SELECT * FROM vendas WHERE token=? AND status='pago'",(token,)).fetchone()
+            l=None
+            if v:
+                ids=[]
+                if getv(v,"itens"):
+                    try: ids=json.loads(v["itens"])
+                    except Exception: ids=[]
+                if not ids and v["livro_id"]: ids=[v["livro_id"]]
+                entregas=expandir_entrega(c, ids)
+                if len(partes)>1 and partes[1].isdigit():
+                    l=next((x for x in entregas if x["id"]==int(partes[1])), None)
+                elif len(entregas)==1:
+                    l=entregas[0]
+            c.close()
+            if l and getv(l,"pdf_bytes"):
+                data=blob(l["pdf_bytes"])
+                tipo=(getv(l,"arquivo_tipo") or "pdf").lower()
+                ctype="application/zip" if tipo=="zip" else "application/pdf"
+                nome=re.sub(r"[^A-Za-z0-9_-]+","-",l["titulo"]).strip("-").lower()[:80] or "ebook"
+                self.send_response(200); self.send_header("Content-Type",ctype)
                 self.send_header("Content-Length",str(len(data)))
-                self.send_header("Content-Disposition","attachment; filename=ebook.pdf")
+                self.send_header("Content-Disposition",f"attachment; filename={nome}.{tipo}")
                 self.end_headers(); return self.wfile.write(data)
             return self.send_html(pagina("Aguardando pagamento","<h1>Pagamento ainda não confirmado</h1><p>Se já pagou, aguarde alguns segundos e recarregue esta página.</p>",a))
         if p.startswith("/capa/"):
@@ -347,17 +437,30 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return self.send_html(b"ok")
-        if p.startswith("/comprar/"):
-            lid=p.split("/")[-1]
-            c=db(); l=c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(lid,)).fetchone(); c.close()
-            if not l: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>"),404)
+        if p.startswith("/comprar/") or p.startswith("/loja/") or p == "/carrinho":
+            c=db()
+            if p == "/carrinho":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                sids = [int(x) for x in (qs.get("ids", [""])[0]).split(",") if x.strip().isdigit()]
+                livros=[livro_por_store(c, sid) for sid in sids]
+            elif p.startswith("/loja/"):
+                sid=p.split("/")[-1]
+                livros=[livro_por_store(c, int(sid))] if sid.isdigit() else []
+            else:
+                livros=[c.execute("SELECT * FROM livros WHERE id=? AND status='publicado'",(p.split("/")[-1],)).fetchone()]
+            c.close()
+            livros=[l for l in livros if l]
+            if not livros: return self.send_html(pagina("404","<h1>Livro não encontrado</h1>"),404)
             if not MP_TOKEN:
                 return self.send_html(pagina("Comprar","<p class=erro>Pix automático ainda não ativado. Compre pelo WhatsApp da loja.</p>"))
+            total=round(sum(float(l["preco"]) for l in livros),2)
+            ganho=round(sum(float(getv(l,"ganho_venda") or GANHO) for l in livros),2)
+            descricao=livros[0]["titulo"] if len(livros)==1 else f"Estante: {len(livros)} ebooks"
             token=secrets.token_urlsafe(24)
             try:
                 pag=mp_api("POST","/v1/payments",{
-                    "transaction_amount": round(float(l["preco"]),2),
-                    "description": l["titulo"], "payment_method_id": "pix",
+                    "transaction_amount": total,
+                    "description": descricao[:200], "payment_method_id": "pix",
                     "payer": {"email": campos.get("email",""),
                               "first_name": (campos.get("nome","").split() or ["Cliente"])[0],
                               "identification": {"type": "CPF",
@@ -371,11 +474,12 @@ class H(BaseHTTPRequestHandler):
                 print("ERRO MERCADO PAGO:", detalhe, flush=True)
                 return self.send_html(pagina("Erro","<p class=erro>Não consegui gerar o Pix agora. Confira nome, e-mail e CPF e tente de novo.</p>"))
             pid=str(pag.get("id",""))
-            c=db(); c.execute("INSERT INTO vendas(livro_id,valor,ganho,email,status,pagamento_id,token) VALUES(?,?,?,?,?,?,?)",
-                (l["id"], float(l["preco"]), GANHO, campos.get("email",""), "pendente", pid, token)); c.commit(); c.close()
+            c=db(); c.execute("INSERT INTO vendas(livro_id,valor,ganho,email,status,pagamento_id,token,itens) VALUES(?,?,?,?,?,?,?,?)",
+                (livros[0]["id"], total, ganho, campos.get("email",""), "pendente", pid, token,
+                 json.dumps([l["id"] for l in livros]))); c.commit(); c.close()
             tx=((pag.get("point_of_interaction") or {}).get("transaction_data") or {})
             qr=tx.get("qr_code",""); img=tx.get("qr_code_base64","")
-            corpo=f"<h1>Pague com Pix</h1><div class=card><b>R$ {l['preco']:.2f}</b>"
+            corpo=f"<h1>Pague com Pix</h1><div class=card><b>R$ {total:.2f}</b>"
             if qr:
                 try:
                     import segno, io as _io
@@ -385,10 +489,59 @@ class H(BaseHTTPRequestHandler):
                     corpo+=f"<p><img alt='QR Pix' style='width:280px;max-width:100%;background:#fff' src='data:image/svg+xml;base64,{img_svg}'></p>"
                 except Exception as e:
                     print("ERRO QR:", e, flush=True)
-
             corpo+=f"<p>Copia e cola:</p><textarea rows=4 readonly>{html.escape(qr)}</textarea>"
             corpo+=f"<p>Depois de pagar, <a href='/pedido/{token}'>clique aqui para liberar o ebook</a>. Guarde este link.</p></div>"
             return self.send_html(pagina("Pague com Pix", corpo))
+        if p == "/admin/importar-loja":
+            # Importação da loja principal (Willy Wonka). Só com IMPORT_TOKEN no Render.
+            if not IMPORT_TOKEN or not secrets.compare_digest(self.headers.get("X-Import-Token",""), IMPORT_TOKEN):
+                return self.send_html(pagina("404","<h1>Não encontrado</h1>"),404)
+            try:
+                store_id=int(campos["store_id"]); preco=float(campos["preco"])
+            except Exception:
+                return self.send_html(b'{"erro":"store_id/preco"}',400)
+            capa_bytes=arquivos.get("capa",(None,None))[1]
+            pdf_bytes=arquivos.get("arquivo",(None,None))[1]
+            entrega=campos.get("entrega_store_ids") or None
+            if entrega:
+                try: entrega=json.dumps([int(x) for x in json.loads(entrega)])
+                except Exception: return self.send_html(b'{"erro":"entrega_store_ids"}',400)
+            if not entrega and not pdf_bytes:
+                # permite atualizar metadados de livro já importado sem reenviar PDF
+                c=db(); existe=livro_por_store(c,store_id); c.close()
+                if not existe: return self.send_html(b'{"erro":"arquivo obrigatorio"}',400)
+            c=db()
+            autor=c.execute("SELECT * FROM autores WHERE email=?",("loja@estante.local",)).fetchone()
+            if not autor:
+                if PG:
+                    aid=c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?) RETURNING id",
+                        ("Willy Wonka","loja@estante.local",hash_senha(secrets.token_urlsafe(24)),"")).fetchone()["id"]
+                else:
+                    aid=c.execute("INSERT INTO autores(nome,email,senha,pix) VALUES(?,?,?,?)",
+                        ("Willy Wonka","loja@estante.local",hash_senha(secrets.token_urlsafe(24)),"")).lastrowid
+            else:
+                aid=autor["id"]
+            existente=c.execute("SELECT * FROM livros WHERE store_id=?",(store_id,)).fetchone()
+            ganho=float(campos["ganho"]) if campos.get("ganho") else preco
+            if existente:
+                c.execute("UPDATE livros SET autor_id=?,titulo=?,genero=?,sinopse=?,preco=?,ganho_venda=?,"
+                          "arquivo_tipo=?,amostra_url=?,entrega_store_ids=?,status='publicado' WHERE store_id=?",
+                    (aid,campos.get("titulo",""),campos.get("genero"),campos.get("sinopse"),preco,ganho,
+                     campos.get("arquivo_tipo","pdf"),campos.get("amostra_url") or None,entrega,store_id))
+                if capa_bytes: c.execute("UPDATE livros SET capa_bytes=? WHERE store_id=?",(capa_bytes,store_id))
+                if pdf_bytes: c.execute("UPDATE livros SET pdf_bytes=?,previa_bytes=NULL WHERE store_id=?",(pdf_bytes,store_id))
+                lid=existente["id"]
+            else:
+                vals=(aid,campos.get("titulo",""),campos.get("genero"),campos.get("faixa"),campos.get("sinopse"),
+                      preco,None,None,None,capa_bytes,pdf_bytes,None,store_id,
+                      campos.get("arquivo_tipo","pdf"),campos.get("amostra_url") or None,entrega,ganho)
+                sql=("INSERT INTO livros(autor_id,titulo,genero,faixa,sinopse,preco,capa,pdf,previa,"
+                     "capa_bytes,pdf_bytes,previa_bytes,store_id,arquivo_tipo,amostra_url,entrega_store_ids,ganho_venda,status) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'publicado')")
+                if PG: lid=c.execute(sql+" RETURNING id",vals).fetchone()["id"]
+                else: lid=c.execute(sql,vals).lastrowid
+            c.commit(); c.close()
+            return self.send_html(json.dumps({"store_id":store_id,"sistema_id":lid}).encode())
         if p == "/cadastrar":
             c = db()
             codigo = secrets.token_hex(4).upper()
